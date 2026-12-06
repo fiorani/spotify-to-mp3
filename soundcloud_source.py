@@ -1,15 +1,19 @@
 """SoundCloud: lettura di playlist e brani, free download, importazione e tag.
 
-Da SoundCloud si scarica SOLO tramite il free download offerto dall'artista
-(scelta dell'utente): un gate tipo Hypeddit/Droploud oppure il pulsante
-Download di SoundCloud stesso. Il sito non scarica lo stream e non aggira i
-gate: mostra il link, l'utente completa il gate nel proprio browser e importa
-il file ottenuto con import_file(), che lo converte e lo tagga.
+Da SoundCloud si scarica SOLO tramite il free download offerto dall'artista:
+un gate tipo Hypeddit/Droploud oppure il pulsante Download di SoundCloud.
+I gate possono essere sbloccati in due modi:
 
-Unica eccezione: se l'artista mette nella descrizione (o nel pulsante «Free
-download») un link a un file vero su Dropbox o Google Drive, quello non ha
-nessun gate e il sito lo scarica da solo (fetch_direct), poi lo importa come
-gli altri.
+  - Automaticamente via sc-gate-dl (https://github.com/D3SOX/sc-gate-dl),
+    se il server è in esecuzione. free_download_link() fornisce l'URL del
+    gate a sc_gate_dl_client.download_track(), che ne gestisce lo sblocco.
+
+  - Manualmente: l'utente apre il link del gate nel browser, scarica il
+    file e lo importa con import_file(), che lo converte e lo tagga.
+
+Unica eccezione senza gate: se l'artista mette nella descrizione un link a
+un file diretto su Dropbox o Google Drive, il sito lo scarica da solo
+(fetch_direct), poi lo importa come gli altri.
 
 Le playlist si leggono dall'API v2 di SoundCloud a blocchi di 50 brani
 (una richiesta per brano, come fa yt-dlp, sarebbe lentissima sulle playlist

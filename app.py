@@ -23,6 +23,7 @@ from pathlib import Path
 from flask import Flask, jsonify, render_template, request, send_file
 
 import soundcloud_source
+import sc_gate_dl_client
 
 BASE_DIR = Path(__file__).resolve().parent
 DOWNLOADS_DIR = BASE_DIR / "downloads"
@@ -231,6 +232,8 @@ class Session:
                     self._do_choose(arg)
                 elif kind == "direct":
                     self._do_direct(arg)
+                elif kind == "gate-dl":
+                    self._do_gate_dl(arg)
             except Exception as exc:  # errore imprevisto: mostralo nella UI
                 self._set(phase="error", message=f"{type(exc).__name__}: {exc}")
 
@@ -524,6 +527,73 @@ class Session:
             self.state["message"] = (
                 f"{failed} link diretti non funzionano: usa il free download "
                 "e importa il file a mano." if failed else ""
+            )
+
+    def _do_gate_dl(self, only):
+        """SoundCloud: scarica i brani con gate (Hypeddit, Droploud…) via sc-gate-dl.
+
+        I file vengono salvati così come arrivano (MP3, ZIP, TXT…) senza
+        conversione né tag aggiuntivi.
+        """
+        self.stop.clear()
+        with self.lock:
+            todo = [
+                e["i"] for e in self.state["songs"]
+                if e.get("gate_kind") == "gate"
+                and e["status"] in ("pending", "error")
+                and (only is None or e["i"] == only)
+            ]
+            if not todo:
+                self.state["phase"] = "ready"
+                return
+            self.state["phase"] = "downloading"
+            self.state["message"] = ""
+            for i in todo:
+                self.state["songs"][i].update(status="queued", note="")
+        failed = 0
+        for i in todo:
+            if self.stop.is_set() or self.closed:
+                break
+            meta = self.sc_meta[i]
+            with self.lock:
+                self.state["songs"][i].update(
+                    status="downloading", note="scarico il gate…"
+                )
+            tmp = Path(tempfile.mkdtemp(prefix=".gate-", dir=DOWNLOADS_DIR))
+            try:
+                raw = sc_gate_dl_client.download_track(
+                    meta["url"], meta.get("gate"),
+                    tmp / "downloaded",
+                    stop=self.stop,
+                )
+                stem = _sanitize(soundcloud_source.file_stem(meta))
+                ext = raw.suffix.lower() or ".bin"
+                dest = self.folder / f"{stem}{ext}"
+                shutil.move(str(raw), dest)
+                result = dict(status="done", file=str(dest),
+                              note=ext.lstrip("."))
+            except sc_gate_dl_client.ScGateDlError as exc:
+                result = dict(status="pending", file=None,
+                              note=f"auto fallito: {exc}")
+            except Exception as exc:
+                result = dict(status="pending", file=None,
+                              note=f"auto fallito: {type(exc).__name__}: {exc}")
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
+            failed += result["status"] == "pending"
+            with self.lock:
+                self.state["songs"][i].update(result)
+                self._recount()
+        with self.lock:
+            for e in self.state["songs"]:
+                if e["status"] in ("queued", "downloading"):
+                    e["status"] = "pending"
+            self.state["phase"] = "ready"
+            self._recount()
+            self.state["message"] = (
+                f"{failed} gate non riusciti automaticamente: "
+                "usa il link 🔓 e poi importa il file a mano."
+                if failed else ""
             )
 
     def _recount(self):
@@ -852,6 +922,43 @@ def api_import(sid, i: int):
         )
         s.state["done"] = sum(e["status"] == "done" for e in s.state["songs"])
         s.state["errors"] = sum(e["status"] == "error" for e in s.state["songs"])
+    return jsonify(ok=True)
+
+
+@app.get("/api/sc-gate-dl")
+def api_sc_gate_dl_status():
+    """Verifica se il server sc-gate-dl è raggiungibile."""
+    return jsonify(
+        available=sc_gate_dl_client.is_available(),
+        url=sc_gate_dl_client.SC_GATE_DL_URL,
+    )
+
+
+@app.post("/api/<sid>/gate-dl")
+def api_gate_dl(sid):
+    """SoundCloud: scarica i brani con gate (Hypeddit, Droploud…) via sc-gate-dl."""
+    s = _get_session(sid)
+    if s is None:
+        return jsonify(error="Scheda inesistente."), 404
+    data = request.get_json(force=True, silent=True) or {}
+    only = data.get("i")
+    with s.lock:
+        if s.source != "soundcloud" or s.state["phase"] != "ready":
+            return jsonify(error="Carica prima una playlist SoundCloud."), 409
+        songs = s.state["songs"]
+        if only is not None and (
+            not isinstance(only, int) or only < 0 or only >= len(songs)
+        ):
+            return jsonify(error="Brano inesistente."), 404
+        if not any(
+            e.get("gate_kind") == "gate"
+            and e["status"] in ("pending", "error")
+            and (only is None or e["i"] == only)
+            for e in songs
+        ):
+            return jsonify(error="Nessun gate da scaricare."), 400
+        s.state["phase"] = "downloading"
+    s.jobs.put(("gate-dl", only))
     return jsonify(ok=True)
 
 

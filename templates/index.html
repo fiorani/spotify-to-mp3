@@ -68,9 +68,9 @@ td.d{color:var(--muted);width:54px;font-variant-numeric:tabular-nums}
 td.s{width:200px;text-align:right}
 a.gate{color:var(--orange);text-decoration:none;font-size:12px;margin-left:8px;white-space:nowrap}
 a.gate:hover{text-decoration:underline}
-button.imp,button.dir{background:none;border:0;padding:0;margin-left:8px;color:var(--muted);
-  font-size:12px;font-weight:400;text-decoration:underline;cursor:pointer}
-button.imp:hover,button.dir:hover{color:var(--fg);filter:none}
+button.imp,button.dir,button.gatedl{background:none;border:0;padding:0;margin-left:8px;
+  color:var(--muted);font-size:12px;font-weight:400;text-decoration:underline;cursor:pointer}
+button.imp:hover,button.dir:hover,button.gatedl:hover{color:var(--fg);filter:none}
 .chip{display:inline-block;padding:3px 10px;border-radius:99px;font-size:12px;font-weight:600}
 .chip.pending,.chip.queued{background:#2a2a2a;color:var(--muted)}
 .chip.downloading,.chip.done{background:#12351f;color:var(--green)}
@@ -98,8 +98,11 @@ a.dl:hover{text-decoration:underline}
   <p class="sub">Incolla il link di una playlist Spotify o SoundCloud: i brani
     vengono salvati sul tuo computer come MP3 320&nbsp;kbps con titolo, artista e
     copertina. Da SoundCloud si scarica solo col <b>free download</b> dei brani
-    (Hypeddit, Droploud… o il pulsante Download di SoundCloud): apri il link,
-    completa il gate nel browser e poi usa <b>importa</b> sulla riga del brano.
+    (Hypeddit, Droploud… o il pulsante Download di SoundCloud). Se
+    <a href="https://github.com/D3SOX/sc-gate-dl" target="_blank"
+      rel="noopener noreferrer" style="color:var(--orange)">sc-gate-dl</a>
+    è in esecuzione, i gate vengono sbloccati automaticamente;
+    altrimenti apri il link, completa il gate nel browser e usa <b>importa</b>.
     Apri più schede col pulsante <b>+</b>
     per scaricare più playlist in parallelo. Solo per uso personale.</p>
 
@@ -133,6 +136,8 @@ a.dl:hover{text-decoration:underline}
           title="Apre in una nuova scheda il free download del prossimo brano da importare">Apri il prossimo free download</button>
         <button class="btnDirect primary" style="display:none"
           title="Scarica da solo i brani il cui artista ha messo un link diretto (Dropbox, Google Drive), senza gate">Scarica i link diretti</button>
+        <button class="btnGateDl primary" style="display:none"
+          title="Scarica automaticamente i brani con gate (Hypeddit, Droploud…) tramite sc-gate-dl">Scarica i gate</button>
         <button class="btnFolder">Apri cartella</button>
         <a class="btnZip" style="display:none"><button>Scarica ZIP</button></a>
       </div>
@@ -151,6 +156,14 @@ const LABEL = {pending:"in coda", queued:"in coda", downloading:"scarico…",
                done:"✓ fatto", error:"✗ errore", choice:"scegli tu ↓",
                skip:"no free DL"};
 const DEFAULT_URL = "https://open.spotify.com/playlist/4DeEDJ04ejoFcEcJQvEhaq?si=09fd9363dc174f09";
+
+let scGateDlAvail = false;
+async function checkScGateDl(){
+  try{
+    const j = await (await fetch("/api/sc-gate-dl")).json();
+    scGateDlAvail = !!j.available;
+  }catch(e){}
+}
 
 const esc = s => String(s ?? "").replace(/[&<>"']/g,
   c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -200,6 +213,7 @@ class Tab {
     this.q(".btnDl").addEventListener("click", () => this.startDl());
     this.q(".btnStop").addEventListener("click", () => this.stopDl());
     this.q(".btnDirect").addEventListener("click", () => this.startDirect());
+    this.q(".btnGateDl").addEventListener("click", () => this.startGateDl());
     this.opened = new Set();  // brani SoundCloud di cui ho già aperto il free download
     this.q(".btnNext").addEventListener("click", () => this.openNext());
     this.q(".btnFolder").addEventListener("click", () => this.openFolder());
@@ -209,6 +223,8 @@ class Tab {
       if(g){ this.opened.add(Number(g.dataset.i)); setTimeout(() => this.render(this.st)); return; }
       const d = e.target.closest("button.dir");
       if(d){ this.startDirect(Number(d.dataset.i)); return; }
+      const g2 = e.target.closest("button.gatedl");
+      if(g2){ this.startGateDl(Number(g2.dataset.i)); return; }
       const b = e.target.closest("button.imp");
       if(!b) return;
       this.importIdx = Number(b.dataset.i);
@@ -275,6 +291,13 @@ class Tab {
     try{
       this.note();
       await post(`/api/${this.sid}/direct`, i === undefined ? {} : {i});
+      this.refresh();
+    }catch(e){ this.note(e.message); }
+  }
+  async startGateDl(i){
+    try{
+      this.note();
+      await post(`/api/${this.sid}/gate-dl`, i === undefined ? {} : {i});
       this.refresh();
     }catch(e){ this.note(e.message); }
   }
@@ -354,6 +377,11 @@ class Tab {
     this.q(".btnDirect").style.display = nDirect ? "" : "none";
     this.q(".btnDirect").disabled = dling;
     this.q(".btnDirect").textContent = "Scarica i link diretti (" + nDirect + ")";
+    const nGate = sc && scGateDlAvail ? st.songs.filter(x =>
+      x.gate_kind === "gate" && (x.status === "pending" || x.status === "error")).length : 0;
+    this.q(".btnGateDl").style.display = nGate ? "" : "none";
+    this.q(".btnGateDl").disabled = dling;
+    this.q(".btnGateDl").textContent = "Scarica i gate (" + nGate + ")";
     this.q(".btnDl").style.display = dling || sc ? "none" : "";
     this.q(".btnStop").style.display = dling ? "" : "none";
     this.q(".btnDl").disabled = remaining === 0 && !st.errors;
@@ -403,6 +431,10 @@ class Tab {
       if(sc && s.direct && !dling && s.status !== "downloading")
         html += `<button class="dir" data-i="${s.i}" ` +
           `title="Scarica il link diretto e importalo">scarica</button>`;
+      if(sc && scGateDlAvail && s.gate_kind === "gate" && !dling
+          && s.status !== "downloading" && s.status !== "done")
+        html += `<button class="gatedl" data-i="${s.i}" ` +
+          `title="Scarica automaticamente il gate tramite sc-gate-dl">auto</button>`;
       if(sc && gate && s.status !== "downloading")
         html += `<button class="imp" data-i="${s.i}" ` +
           `title="Importa il file che hai scaricato (MP3, WAV, AIFF, FLAC o ZIP)">importa</button>`;
@@ -491,6 +523,7 @@ async function closeTab(tab){
 }
 
 async function init(){
+  checkScGateDl();  // fire-and-forget: non blocca il caricamento della pagina
   let ids = [];
   try{ ids = (await (await fetch("/api/tabs")).json()).tabs || []; }
   catch(e){}
