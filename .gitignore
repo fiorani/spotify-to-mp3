@@ -3,3 +3,4 @@ downloads/
 __pycache__/
 *.zip
 .DS_Store
+sc-gate-dl/
