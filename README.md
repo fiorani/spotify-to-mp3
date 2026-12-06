@@ -1,11 +1,30 @@
-# Spotify / SoundCloud → MP3 (sito locale)
+# Spotify / SoundCloud → MP3
 
-Sito web che gira solo sul tuo computer: incolli il link di una playlist
-Spotify o SoundCloud e scarica tutti i brani in MP3 320 kbps, con titolo,
-artista e copertina nei tag. Da Spotify vengono letti solo i metadati: l'audio
-viene cercato e scaricato da YouTube tramite [spotdl](https://github.com/spotDL/spotify-downloader)
-e yt-dlp. Da SoundCloud l'audio arriva direttamente con yt-dlp.
-**Solo per uso personale.**
+Sito web che gira solo sul tuo computer. Incolla il link di una playlist
+Spotify o SoundCloud e scarica tutti i brani come MP3 320 kbps con titolo,
+artista e copertina nei tag. **Solo per uso personale.**
+
+- **Spotify** — legge i metadati della playlist, cerca l'audio su YouTube
+  Music / YouTube via [spotdl](https://github.com/spotDL/spotify-downloader) +
+  yt-dlp, salva in MP3 320 kbps con i tag Spotify.
+- **SoundCloud** — scarica solo tramite il free download offerto dall'artista
+  (Hypeddit, Droploud, Gaterush, pulsante Download SC…). I gate possono essere
+  aperti a mano oppure sbloccati in automatico con
+  [sc-gate-dl](https://github.com/D3SOX/sc-gate-dl).
+
+---
+
+## Requisiti
+
+| Cosa | Versione |
+|------|----------|
+| Python | 3.11 o superiore |
+| Node / Bun / Deno | almeno uno (serve a yt-dlp per YouTube) |
+| FFmpeg | scaricato da spotdl al primo avvio se manca |
+
+Le librerie Python si installano da sole in un venv al primo `./run.sh`.
+
+---
 
 ## Avvio
 
@@ -13,58 +32,219 @@ e yt-dlp. Da SoundCloud l'audio arriva direttamente con yt-dlp.
 ./run.sh
 ```
 
-Il browser si apre da solo su <http://127.0.0.1:8765>. Per fermare il
-server: `Ctrl+C` nel terminale.
+Il browser si apre da solo su <http://127.0.0.1:8765>.  
+Per fermare il server: `Ctrl+C` nel terminale.
 
-## Come si usa
+La porta si può cambiare con la variabile d'ambiente `PORT`:
 
-1. Incolla il link della playlist e premi **Carica playlist**.
-2. Premi **Scarica tutto in MP3** e aspetta (4 brani alla volta).
-3. I file finiscono in `downloads/<nome playlist>/`. Puoi usare
-   **Apri cartella**, **Scarica ZIP** o il link *salva* sul singolo brano.
-4. Col pulsante **＋ scheda** apri altre schede: ognuna scarica una playlist
-   diversa in parallelo, indipendente dalle altre. Usa playlist diverse per
-   scheda (la stessa playlist in due schede scrive sugli stessi file).
+```bash
+PORT=9000 ./run.sh
+```
+
+---
+
+## Spotify
+
+1. Incolla il link della playlist Spotify e premi **Carica playlist**.
+2. Premi **Scarica tutto in MP3** (scarica 4 brani alla volta).
+3. I file finiscono in `downloads/<nome playlist>/`.
+4. Se qualche brano non viene trovato automaticamente, la riga mostra dei
+   candidati: scegli quello giusto dall'elenco.
+5. Se qualche brano fallisce, **Riprova gli errori** ritenta solo quelli.
+
+I tag includono: titolo, artista, album, data, genere, copertina, ISRC e
+numero di traccia (da Spotify). L'audio viene da YouTube Music o YouTube,
+non da Spotify.
+
+---
 
 ## SoundCloud
 
-Da SoundCloud si scarica **solo tramite il free download** che l'artista
-offre (niente stream):
+Da SoundCloud si scarica **solo con il free download** offerto dall'artista.
+I brani senza free download restano esclusi (il sito non aggira i gate e
+non agisce sui tuoi account social).
 
-1. Incolla il link di una playlist (`soundcloud.com/utente/sets/nome`; per
-   quelle private il link di condivisione che finisce con `/s-…`) o di un
-   singolo brano. I brani singoli finiscono in `downloads/Brani SoundCloud/`.
-2. I brani con free download hanno il link **🔓 free DL** (Hypeddit,
-   Droploud, Gaterush…) oppure **⬇ download SC** (pulsante Download sulla
-   pagina SoundCloud, serve il login). Il pulsante **Apri il prossimo free
-   download** li apre uno alla volta.
-3. Completa il gate nel tuo browser (follow, like, email… come chiede
-   l'artista), poi premi **importa** sulla riga del brano e scegli il file
-   scaricato: MP3, WAV, AIFF, FLAC o uno ZIP con un solo audio. Gli MP3
-   vengono solo taggati (nessuna ricodifica), gli altri formati convertiti
-   in MP3 320 kbps.
+### Tipi di free download riconosciuti
 
-Se l'artista ha messo nella descrizione (o nel pulsante «Free download») un
-link a un file su **Dropbox** o **Google Drive**, non c'è nessun gate: il
-brano ha il link **⬇ link diretto** e il pulsante **Scarica i link diretti**
-(o **scarica** sulla riga) lo scarica da solo, lo converte e lo tagga. Si
-scarica solo da quei due siti, i file devono essere audio o uno ZIP con un
-solo audio, e se la durata è molto diversa da quella del brano il file viene
-rifiutato (potrebbe essere un altro brano o un pack): in quel caso usa
-**importa** a mano.
+| Icona | Tipo | Come funziona |
+|-------|------|---------------|
+| 🔓 free DL | Gate (Hypeddit, Droploud, Gaterush…) | vedi sezioni sotto |
+| ⬇ link diretto | Dropbox / Google Drive nella descrizione | scaricato automaticamente |
+| ⬇ download SC | Pulsante Download nativo di SoundCloud | richiede login SoundCloud |
 
-I brani senza free download restano esclusi. Il sito non aggira i gate e
-non agisce sui tuoi account. I tag vengono da SoundCloud: titolo e artista
-(dal titolo «Artista - Titolo» quando c'è), album, data, genere, etichetta,
-ISRC, copertina, link al brano e link del free download.
+I tag vengono da SoundCloud: titolo, artista (estratto dal formato «Artista -
+Titolo» se presente), album, data, genere, etichetta, ISRC, copertina, URL
+del brano e URL del free download.
 
-## Note
+### Caricare una playlist
 
-- Al primo avvio scarica FFmpeg automaticamente se non è installato.
-- I brani già scaricati vengono saltati: puoi interrompere e riprendere,
-  o riavviare il server, senza perdere nulla.
-- Se qualche brano fallisce (raro), il pulsante **Riprova gli errori**
-  ritenta solo quelli.
-- Se all'improvviso falliscono **tutti** i download, quasi sempre yt-dlp è
-  troppo vecchio per YouTube/SoundCloud: aggiornalo con
-  `.venv/bin/pip install -U "yt-dlp[default]"` e riavvia il server.
+Incolla uno di questi formati:
+
+```
+https://soundcloud.com/utente/sets/nome-playlist
+https://soundcloud.com/utente/sets/nome-playlist/s-XXXXXXXX   ← playlist privata
+https://soundcloud.com/utente/nome-brano                       ← brano singolo
+```
+
+Le playlist private funzionano solo con il link di condivisione che contiene
+il secret token (`/s-…`).  
+I brani singoli vengono salvati in `downloads/Brani SoundCloud/`.
+
+---
+
+## SoundCloud – gate manuali
+
+1. Premi **Apri il prossimo free download**: apre il gate nel browser uno
+   alla volta.
+2. Completa il gate nel browser (follow, like, inserisci l'email…).
+3. Il browser scarica il file (MP3, WAV, AIFF, FLAC, ZIP con un audio…).
+4. Premi **importa** sulla riga del brano e scegli il file scaricato.
+   - MP3 → solo tag, nessuna ricodifica.
+   - WAV, AIFF, FLAC → convertito in MP3 320 kbps con FFmpeg.
+   - ZIP con un solo audio → estratto e convertito.
+
+---
+
+## SoundCloud – gate automatici (sc-gate-dl)
+
+[sc-gate-dl](https://github.com/D3SOX/sc-gate-dl) è un server separato scritto
+in Bun/TypeScript che sblocca i gate in automatico. Quando è in esecuzione
+compaiono due pulsanti extra:
+
+- **Scarica i gate (N)** — avvia il download automatico di tutti i brani con gate.
+- **auto** (per singola riga) — avvia il download automatico di quel brano.
+
+Se sc-gate-dl fallisce (gate con step sociali complessi, timeout…) il brano
+torna a «pending» con il messaggio dell'errore: il flusso manuale rimane sempre
+disponibile come fallback.
+
+### Installazione e configurazione di sc-gate-dl
+
+```bash
+# Installa Bun (se non ce l'hai)
+curl -fsSL https://bun.sh/install | bash
+
+# Clona nella cartella del progetto (o altrove, non importa)
+git clone https://github.com/D3SOX/sc-gate-dl
+cd sc-gate-dl
+
+# Installa le dipendenze
+bun install
+
+# Accedi a SoundCloud (serve una volta sola)
+bun start --login
+
+# Avvia il server (porta 3000)
+bun run serve
+```
+
+**File `.env`** (dentro la cartella di sc-gate-dl):
+
+```dotenv
+GATE_NAME=Il Tuo Nome
+GATE_EMAIL=tua@email.com
+```
+
+Molti gate Hypeddit e Droploud richiedono un'email: senza questi campi
+falliscono con «This gate requires an email».
+
+### Droploud e Firefox
+
+Droploud richiede un repost su SoundCloud come step del gate. sc-gate-dl
+usa **Firefox** per farlo (più affidabile con DataDome). Se Firefox non è
+installato, cade su CloakBrowser che viene bloccato più facilmente.
+
+```bash
+brew install --cask firefox
+```
+
+Dopo l'installazione, riavvia `bun run serve`: sc-gate-dl trova Firefox da solo.
+
+### Link diretti (Dropbox / Google Drive)
+
+Se l'artista mette nella descrizione o nel campo «Free download» un link
+diretto a un file su Dropbox o Google Drive, il sito lo scarica da solo senza
+aprire nessun gate:
+
+- il pulsante **Scarica i link diretti** li processa tutti in batch;
+- il pulsante **scarica** sulla singola riga scarica quel brano.
+
+Vengono scaricati solo da Dropbox e Google Drive (anche dopo redirect).
+Se la durata del file differisce più del 20% da quella del brano (pack
+multi-traccia, file sbagliato…) il download viene rifiutato: usa **importa**
+in quel caso.
+
+---
+
+## Schede multiple
+
+Il pulsante **＋ scheda** apre una nuova scheda: ogni scheda ha la sua sessione
+indipendente e scarica una playlist diversa in parallelo.
+
+> Usa playlist diverse per scheda: la stessa playlist in due schede scrive
+> sugli stessi file.
+
+---
+
+## Struttura dei file
+
+```
+downloads/
+  Nome Playlist Spotify/
+    Artista - Titolo.mp3
+    …
+  Nome Playlist SoundCloud/
+    Artista - Titolo.mp3        ← importato via gate
+    Artista - Titolo.zip        ← scaricato via sc-gate-dl (pack)
+    …
+  Brani SoundCloud/             ← brani singoli
+```
+
+I brani già presenti vengono saltati al riavvio: puoi interrompere e riprendere
+senza perdere nulla.
+
+---
+
+## Variabili d'ambiente
+
+| Variabile | Default | Descrizione |
+|-----------|---------|-------------|
+| `PORT` | `8765` | Porta del server Flask |
+| `SC_GATE_DL_URL` | `http://127.0.0.1:3000` | URL del server sc-gate-dl |
+
+---
+
+## Risoluzione problemi
+
+### Tutti i download Spotify falliscono con «YT-DLP download error»
+
+yt-dlp è probabilmente troppo vecchio per YouTube (HTTP 403). Aggiornalo:
+
+```bash
+.venv/bin/pip install -U "yt-dlp[default]"
+```
+
+Poi riavvia il server.
+
+### «require Deno» / «no JavaScript runtime»
+
+Installa Node.js (o Bun o Deno): serve a yt-dlp per risolvere le challenge
+anti-bot di YouTube. Il messaggio «require Deno» di spotdl è fuorviante:
+Node basta.
+
+### sc-gate-dl: «Waiting for selector `#downloadProcess` failed»
+
+Il gate richiede uno step sociale (follow Spotify, Instagram…) che sc-gate-dl
+non riesce a completare. Usa il flusso manuale: apri il link 🔓, completa il
+gate nel browser, poi **importa**.
+
+### sc-gate-dl Droploud: «API GraphQL/PUT repost failed — HTTP 403 DataDome»
+
+DataDome blocca il repost automatico su SoundCloud. Installa Firefox (vedi
+sopra): sc-gate-dl lo usa per aprire la pagina SC e fare il repost con un
+browser reale, che DataDome accetta.
+
+### FFmpeg non trovato
+
+Al primo avvio il sito scarica FFmpeg da solo (in `~/.spotdl/`). Se dovesse
+fallire, installa FFmpeg manualmente con `brew install ffmpeg`.
