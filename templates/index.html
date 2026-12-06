@@ -4,11 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="icon" href="data:,">
-<title>Spotify → MP3</title>
+<title>Spotify / SoundCloud → MP3</title>
 <style>
 :root{
   --bg:#121212; --card:#181818; --card2:#242424; --fg:#fff;
-  --muted:#a7a7a7; --green:#1db954; --red:#e05c5c;
+  --muted:#a7a7a7; --green:#1db954; --red:#e05c5c; --orange:#ff7a1a;
 }
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--fg);
@@ -16,6 +16,7 @@ body{margin:0;background:var(--bg);color:var(--fg);
 .wrap{max-width:900px;margin:0 auto;padding:30px 20px 90px}
 h1{font-size:27px;margin:0 0 6px}
 h1 .g{color:var(--green)}
+h1 .o{color:var(--orange)}
 .sub{color:var(--muted);margin:0 0 20px;font-size:14px;line-height:1.5}
 .tabbar{display:flex;gap:6px;margin:0 0 18px;flex-wrap:wrap;align-items:center}
 .tab{display:flex;align-items:center;gap:8px;padding:8px 12px;border-radius:10px;
@@ -64,12 +65,19 @@ td.c{width:48px}
 td.c img{width:38px;height:38px;border-radius:6px;object-fit:cover;background:#333;display:block}
 td.t .a{color:var(--muted);font-size:12px;margin-top:2px}
 td.d{color:var(--muted);width:54px;font-variant-numeric:tabular-nums}
-td.s{width:170px;text-align:right}
+td.s{width:200px;text-align:right}
+a.gate{color:var(--orange);text-decoration:none;font-size:12px;margin-left:8px;white-space:nowrap}
+a.gate:hover{text-decoration:underline}
+button.imp,button.dir{background:none;border:0;padding:0;margin-left:8px;color:var(--muted);
+  font-size:12px;font-weight:400;text-decoration:underline;cursor:pointer}
+button.imp:hover,button.dir:hover{color:var(--fg);filter:none}
 .chip{display:inline-block;padding:3px 10px;border-radius:99px;font-size:12px;font-weight:600}
 .chip.pending,.chip.queued{background:#2a2a2a;color:var(--muted)}
 .chip.downloading,.chip.done{background:#12351f;color:var(--green)}
 .chip.error{background:#3a1d1d;color:var(--red)}
 .chip.choice{background:#3a2f14;color:#e8b64c}
+.chip.skip{background:none;color:#5c5c5c;font-weight:400}
+tr.skip td{opacity:.45}
 .pickbox{display:flex;gap:8px;margin-top:8px;align-items:center;flex-wrap:wrap}
 .pickbox select{max-width:360px;background:var(--card2);color:var(--fg);
   border:1px solid #3a3a3a;border-radius:8px;padding:6px 8px;font-size:12px}
@@ -86,11 +94,14 @@ a.dl:hover{text-decoration:underline}
 </head>
 <body>
 <div class="wrap">
-  <h1>Spotify <span class="g">→ MP3</span></h1>
-  <p class="sub">Incolla il link di una playlist Spotify: i brani vengono cercati su
-    YouTube e salvati sul tuo computer come MP3 320&nbsp;kbps con titolo, artista e
-    copertina. Apri più schede col pulsante <b>+</b> per scaricare più playlist
-    in parallelo. Solo per uso personale.</p>
+  <h1>Spotify <span class="o">/ SoundCloud</span> <span class="g">→ MP3</span></h1>
+  <p class="sub">Incolla il link di una playlist Spotify o SoundCloud: i brani
+    vengono salvati sul tuo computer come MP3 320&nbsp;kbps con titolo, artista e
+    copertina. Da SoundCloud si scarica solo col <b>free download</b> dei brani
+    (Hypeddit, Droploud… o il pulsante Download di SoundCloud): apri il link,
+    completa il gate nel browser e poi usa <b>importa</b> sulla riga del brano.
+    Apri più schede col pulsante <b>+</b>
+    per scaricare più playlist in parallelo. Solo per uso personale.</p>
 
   <div class="tabbar" id="tabbar">
     <button id="tabAdd" class="tabadd" title="Nuova scheda" onclick="addTab()">＋ scheda</button>
@@ -103,7 +114,7 @@ a.dl:hover{text-decoration:underline}
   <div class="pane">
     <div class="row">
       <input class="url" type="text" spellcheck="false"
-        placeholder="https://open.spotify.com/playlist/…">
+        placeholder="Link di una playlist Spotify o SoundCloud">
       <button class="btnLoad primary">Carica playlist</button>
     </div>
     <div class="banner"></div>
@@ -118,6 +129,10 @@ a.dl:hover{text-decoration:underline}
       <div class="actions">
         <button class="btnDl primary">Scarica tutto in MP3</button>
         <button class="btnStop" style="display:none">Ferma</button>
+        <button class="btnNext primary" style="display:none"
+          title="Apre in una nuova scheda il free download del prossimo brano da importare">Apri il prossimo free download</button>
+        <button class="btnDirect primary" style="display:none"
+          title="Scarica da solo i brani il cui artista ha messo un link diretto (Dropbox, Google Drive), senza gate">Scarica i link diretti</button>
         <button class="btnFolder">Apri cartella</button>
         <a class="btnZip" style="display:none"><button>Scarica ZIP</button></a>
       </div>
@@ -125,17 +140,22 @@ a.dl:hover{text-decoration:underline}
       <div class="pinfo"><span class="pText"></span><span class="pEta"></span></div>
       <div class="folder"></div>
       <table class="tbl"><tbody></tbody></table>
+      <input class="impFile" type="file" hidden
+        accept=".mp3,.wav,.aif,.aiff,.flac,.m4a,.ogg,.opus,.zip,audio/*">
     </div>
   </div>
 </template>
 
 <script>
 const LABEL = {pending:"in coda", queued:"in coda", downloading:"scarico…",
-               done:"✓ fatto", error:"✗ errore", choice:"scegli tu ↓"};
+               done:"✓ fatto", error:"✗ errore", choice:"scegli tu ↓",
+               skip:"no free DL"};
 const DEFAULT_URL = "https://open.spotify.com/playlist/4DeEDJ04ejoFcEcJQvEhaq?si=09fd9363dc174f09";
 
 const esc = s => String(s ?? "").replace(/[&<>"']/g,
   c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+// solo link http(s) negli href: i link SoundCloud vengono da descrizioni di terzi
+const safeUrl = u => /^https?:\/\//i.test(u || "") ? u : null;
 const fmtDur = s => Math.floor(s/60) + ":" + String(s%60).padStart(2,"0");
 
 async function post(path, body){
@@ -179,10 +199,46 @@ class Tab {
     this.q(".btnLoad").addEventListener("click", () => this.loadPl());
     this.q(".btnDl").addEventListener("click", () => this.startDl());
     this.q(".btnStop").addEventListener("click", () => this.stopDl());
+    this.q(".btnDirect").addEventListener("click", () => this.startDirect());
+    this.opened = new Set();  // brani SoundCloud di cui ho già aperto il free download
+    this.q(".btnNext").addEventListener("click", () => this.openNext());
     this.q(".btnFolder").addEventListener("click", () => this.openFolder());
     this.q(".btnZip").href = `/api/${sid}/zip`;
+    this.q(".tbl").addEventListener("click", e => {
+      const g = e.target.closest("a.gate");
+      if(g){ this.opened.add(Number(g.dataset.i)); setTimeout(() => this.render(this.st)); return; }
+      const d = e.target.closest("button.dir");
+      if(d){ this.startDirect(Number(d.dataset.i)); return; }
+      const b = e.target.closest("button.imp");
+      if(!b) return;
+      this.importIdx = Number(b.dataset.i);
+      this.q(".impFile").click();
+    });
+    this.q(".impFile").addEventListener("change", () => this.importFile());
+  }
+  async importFile(){
+    const input = this.q(".impFile"), file = input.files[0], i = this.importIdx;
+    input.value = "";
+    if(!file || i === undefined) return;
+    const fd = new FormData();
+    fd.append("file", file);
+    this.note("Importo «" + file.name + "»…", 30 * 60 * 1000);
+    try{
+      const r = await fetch(`/api/${this.sid}/import/${i}`, {method:"POST", body:fd});
+      const j = await r.json().catch(() => ({}));
+      if(!r.ok) throw new Error(j.error || "Importazione fallita");
+      this.note("«" + file.name + "» importato.", 4000);
+    }catch(e){ this.note(e.message); }
+    this.refresh();
   }
   q(sel){ return this.pane.querySelector(sel); }
+  // messaggio della scheda (es. esito di un'importazione): il polling dello
+  // stato non lo cancella finché non scade o non lo sostituisce un'altra azione
+  note(msg, ms = 8000){
+    this.localMsg = msg || "";
+    this.localUntil = msg ? Date.now() + ms : 0;
+    this.banner(msg);
+  }
   banner(msg){
     const b = this.q(".banner");
     if(msg){ b.textContent = msg; b.style.display = "block"; }
@@ -190,17 +246,37 @@ class Tab {
   }
   async loadPl(){
     try{
-      this.banner(); this.rowsBuilt = 0;
+      this.note(); this.rowsBuilt = 0;
       await post(`/api/${this.sid}/load`, {url: this.q(".url").value});
       this.refresh();
-    }catch(e){ this.banner(e.message); }
+    }catch(e){ this.note(e.message); }
   }
   async startDl(){
     try{
-      this.banner(); this.hist = [];
+      this.note(); this.hist = [];
       await post(`/api/${this.sid}/download`);
       this.refresh();
-    }catch(e){ this.banner(e.message); }
+    }catch(e){ this.note(e.message); }
+  }
+  // SoundCloud: un clic = un free download aperto (i browser bloccano le
+  // finestre aperte in serie senza un clic dell'utente)
+  openNext(){
+    if(!this.st) return;
+    const todo = this.st.songs.filter(x => x.status !== "done" && safeUrl(x.gate));
+    if(!todo.length) return;
+    let next = todo.find(x => !this.opened.has(x.i));
+    if(!next){ this.opened.clear(); next = todo[0]; }  // giro finito: ricomincia
+    this.opened.add(next.i);
+    window.open(safeUrl(next.gate), "_blank", "noopener,noreferrer");
+    this.rows[next.i]?.scrollIntoView({block: "center", behavior: "smooth"});
+    this.render(this.st);
+  }
+  async startDirect(i){
+    try{
+      this.note();
+      await post(`/api/${this.sid}/direct`, i === undefined ? {} : {i});
+      this.refresh();
+    }catch(e){ this.note(e.message); }
   }
   async stopDl(){ try{ await post(`/api/${this.sid}/stop`); }catch(e){} }
   async openFolder(){ try{ await post(`/api/${this.sid}/open-folder`); }catch(e){} }
@@ -227,34 +303,58 @@ class Tab {
     const nChoice = st.songs.filter(x => x.status === "choice").length;
     const name = st.playlist ? st.playlist.name : "Nuova scheda";
     this.btn.querySelector(".tname").textContent = name;
+    const sc = !!st.playlist && st.playlist.source === "soundcloud";
     const stat = this.btn.querySelector(".tstat");
     stat.classList.toggle("err",
       st.phase === "error" || (st.phase === "done" && st.errors > 0));
     stat.textContent =
       loading ? "carico…" :
+      sc && st.phase === "ready" ? st.done + "/" + st.free_total :
       dling ? (st.done + st.errors) + "/" + st.total :
       st.phase === "error" ? "✗" :
       st.phase === "done" ? (st.errors || nChoice ? "⚠" : "✓") : "";
 
     this.q(".btnLoad").disabled = loading || dling;
     this.q(".btnLoad").textContent = loading ? "Carico…" : "Carica playlist";
-    this.banner(st.phase === "error" || st.message ? st.message : "");
+    const local = Date.now() < (this.localUntil || 0) ? this.localMsg : "";
+    this.banner(st.phase === "error" || st.message ? st.message : local);
 
     if(!st.songs.length){ this.q(".card").style.display = "none"; return; }
     this.q(".card").style.display = "block";
     this.q(".plName").textContent = st.playlist.name;
-    this.q(".plMeta").textContent = st.total + " brani";
+    this.q(".plMeta").textContent = st.total + " brani" +
+      (sc ? " · SoundCloud · " + st.free_total + " con free download" : "");
     if(st.playlist.cover) this.q(".plCover").src = st.playlist.cover;
     this.q(".folder").textContent = "📁 " + st.folder;
 
     const fin = st.done + st.errors, remaining = st.total - fin;
-    this.q(".pfill").style.width = (100 * fin / st.total) + "%";
-    this.q(".pText").textContent = st.done + " / " + st.total + " scaricati" +
-      (nChoice ? " · " + nChoice + " da scegliere" : "") +
-      (st.errors ? " · " + st.errors + " errori" : "");
+    if(sc){
+      const skip = st.total - st.free_total;
+      this.q(".pfill").style.width = (st.free_total ? 100 * st.done / st.free_total : 0) + "%";
+      this.q(".pText").textContent = st.done + " / " + st.free_total +
+        " free download importati" + (skip ? " · " + skip + " senza free download" : "");
+    }else{
+      this.q(".pfill").style.width = (100 * fin / st.total) + "%";
+      this.q(".pText").textContent = st.done + " / " + st.total + " scaricati" +
+        (nChoice ? " · " + nChoice + " da scegliere" : "") +
+        (st.errors ? " · " + st.errors + " errori" : "");
+    }
     this.eta(st, fin);
 
-    this.q(".btnDl").style.display = dling ? "none" : "";
+    const left = sc ? st.free_total - st.done : 0;
+    const unopened = sc ? st.songs.filter(x =>
+      x.status !== "done" && x.gate && !this.opened.has(x.i)).length : 0;
+    this.q(".btnNext").style.display = sc ? "" : "none";
+    this.q(".btnNext").disabled = left === 0;
+    this.q(".btnNext").textContent = left === 0 ? "Tutti i free download importati" :
+      unopened ? "Apri il prossimo free download (" + unopened + " da aprire)" :
+      "Riapri dal primo non importato";
+    const nDirect = sc ? st.songs.filter(x =>
+      x.direct && (x.status === "pending" || x.status === "error")).length : 0;
+    this.q(".btnDirect").style.display = nDirect ? "" : "none";
+    this.q(".btnDirect").disabled = dling;
+    this.q(".btnDirect").textContent = "Scarica i link diretti (" + nDirect + ")";
+    this.q(".btnDl").style.display = dling || sc ? "none" : "";
     this.q(".btnStop").style.display = dling ? "" : "none";
     this.q(".btnDl").disabled = remaining === 0 && !st.errors;
     this.q(".btnDl").textContent =
@@ -280,13 +380,32 @@ class Tab {
     }
     for(const s of st.songs){
       const tr = this.rows[s.i], cell = tr.cells[4];
+      tr.classList.toggle("skip", s.status === "skip");
+      const label = sc && s.status === "pending" ?
+        (s.note ? "stream, da sostituire" : s.direct ? "link diretto" : "da importare") : LABEL[s.status];
       let html = `<span class="chip ${s.status}" title="${esc(s.note)}">` +
         (s.status === "downloading" ? '<span class="spin"></span>' : "") +
-        LABEL[s.status] +
+        label +
         (s.status === "done" && s.note ? ` (${esc(s.note)})` : "") +
         `</span>`;
       if(s.status === "done")
         html += ` <a class="dl" href="/api/${this.sid}/file/${s.i}">salva</a>`;
+      const gate = safeUrl(s.gate);
+      if(gate && s.status !== "done")
+        html += `<a class="gate" data-i="${s.i}" href="${esc(gate)}" target="_blank" ` +
+          `rel="noopener noreferrer" title="` +
+          (s.gate_kind === "soundcloud" ?
+            `Pulsante Download sulla pagina SoundCloud (serve il login), poi importa il file">⬇ download SC` :
+          s.gate_kind === "direct" ?
+            `Link diretto dell'artista (nessun gate): puoi anche scaricarlo da solo">⬇ link diretto` :
+            `Completa il gate, poi importa il file">🔓 free DL`) +
+          (this.opened.has(s.i) ? " ✓" : "") + `</a>`;
+      if(sc && s.direct && !dling && s.status !== "downloading")
+        html += `<button class="dir" data-i="${s.i}" ` +
+          `title="Scarica il link diretto e importalo">scarica</button>`;
+      if(sc && gate && s.status !== "downloading")
+        html += `<button class="imp" data-i="${s.i}" ` +
+          `title="Importa il file che hai scaricato (MP3, WAV, AIFF, FLAC o ZIP)">importa</button>`;
       if(cell.innerHTML !== html) cell.innerHTML = html;
       this.pickbox(tr, s);
     }
@@ -318,7 +437,7 @@ class Tab {
       try{
         await post(`/api/${this.sid}/choose`, {i: s.i, url: sel.value});
         this.refresh();
-      }catch(e){ this.banner(e.message); btn.disabled = false; }
+      }catch(e){ this.note(e.message); btn.disabled = false; }
     });
     tcell.appendChild(box);
   }

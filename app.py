@@ -9,6 +9,7 @@ ognuna con la propria sessione indipendente. Solo per uso personale.
 import copy
 import os
 import queue
+import tempfile
 import re
 import shutil
 import subprocess
@@ -16,17 +17,22 @@ import sys
 import threading
 import uuid
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from flask import Flask, jsonify, render_template, request, send_file
+
+import soundcloud_source
 
 BASE_DIR = Path(__file__).resolve().parent
 DOWNLOADS_DIR = BASE_DIR / "downloads"
 PORT = int(os.environ.get("PORT", "8765"))
 CHUNK_SIZE = 4  # brani scaricati in parallelo per blocco (per scheda)
 THREADS = 4
+ALBUM_THREADS = 8  # richieste album in parallelo al caricamento (12 = errori)
 
 app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 1024**3  # file importati (WAV lunghi)
 
 # Il client Spotify di spotdl è un singleton di processo: si inizializza una
 # volta sola e si condivide fra le schede. Ogni scheda ha invece il proprio
@@ -47,12 +53,21 @@ def _blank_state():
         "total": 0,
         "done": 0,
         "errors": 0,
+        "free_total": 0,  # SoundCloud: brani che hanno un free download
     }
 
 
 def _sanitize(name: str) -> str:
     name = re.sub(r'[\\/:*?"<>|]', "", name).strip().rstrip(".")
     return name or "playlist"
+
+
+def _try(func, *args):
+    """func(*args), oppure None se solleva un'eccezione."""
+    try:
+        return func(*args)
+    except Exception:
+        return None
 
 
 def _js_runtime_args() -> str:
@@ -82,6 +97,28 @@ def _downloader_settings() -> dict:
     }
 
 
+_ffmpeg_lock = threading.Lock()
+_ffmpeg = None
+
+
+def _ensure_ffmpeg(status_cb) -> str:
+    """Percorso di FFmpeg (quello di spotdl, scaricato la prima volta)."""
+    global _ffmpeg
+    with _ffmpeg_lock:
+        if _ffmpeg is None:
+            from spotdl.utils.ffmpeg import (
+                download_ffmpeg,
+                get_ffmpeg_path,
+                is_ffmpeg_installed,
+            )
+
+            if not is_ffmpeg_installed():
+                status_cb("Scarico FFmpeg (serve solo la prima volta)…")
+                download_ffmpeg()
+            _ffmpeg = str(get_ffmpeg_path() or "ffmpeg")
+        return _ffmpeg
+
+
 def _ensure_spotify(status_cb):
     """FFmpeg e client Spotify: inizializzati una sola volta per processo."""
     global _spotify_ready
@@ -89,13 +126,9 @@ def _ensure_spotify(status_cb):
         if _spotify_ready:
             return
         from spotdl.utils.config import DEFAULT_CONFIG
-        from spotdl.utils.ffmpeg import download_ffmpeg, is_ffmpeg_installed
         from spotdl.utils.spotify import SpotifyClient
 
-        if not is_ffmpeg_installed():
-            status_cb("Scarico FFmpeg (serve solo la prima volta)…")
-            download_ffmpeg()
-
+        _ensure_ffmpeg(status_cb)
         SpotifyClient.init(
             client_id=DEFAULT_CONFIG["client_id"],
             client_secret=DEFAULT_CONFIG["client_secret"],
@@ -105,7 +138,51 @@ def _ensure_spotify(status_cb):
             headless=True,
             use_official_api=False,
         )
+        _keep_playlist_albums()
         _spotify_ready = True
+
+
+def _keep_playlist_albums():
+    """Il client gratuito di spotdl (SpotipyFree) scarta l'album dei brani
+    di una playlist, anche se i dati grezzi lo contengono: senza, mancano
+    copertina, album e data, e spotdl li richiedeva brano per brano (lento).
+    Qui lo si conserva nella stessa risposta."""
+    try:
+        from SpotipyFree.Formatter import SpotifyFormatter
+    except ImportError:
+        return
+    original = SpotifyFormatter.formatPlaylistTrack
+    if getattr(original, "keeps_album", False):
+        return
+
+    def format_with_album(track):
+        meta = original(track)
+        try:
+            raw = track["itemV2"]["data"]["albumOfTrack"]
+            date = raw["date"]["isoString"]
+            cut = {"YEAR": 4, "MONTH": 7}.get(raw["date"].get("precision"), 10)
+            meta["track"]["album"] = {
+                "id": raw["uri"].removeprefix("spotify:album:"),
+                "name": raw["name"],
+                "artists": [
+                    {"name": a["profile"]["name"]} for a in raw["artists"]["items"]
+                ],
+                "release_date": date[:cut],
+                "images": [
+                    {
+                        "url": img["url"],
+                        "width": img.get("width") or 0,
+                        "height": img.get("height") or 0,
+                    }
+                    for img in raw["coverArt"]["sources"]
+                ],
+            }
+        except (KeyError, TypeError, AttributeError):
+            pass  # formato cambiato: ci pensa il ricaricamento in _search
+        return meta
+
+    format_with_album.keeps_album = True
+    SpotifyFormatter.formatPlaylistTrack = staticmethod(format_with_album)
 
 
 class Session:
@@ -118,7 +195,10 @@ class Session:
         self.closed = False  # scheda chiusa: abbandona il lavoro in coda
         self.stop = threading.Event()
         self.jobs: queue.Queue = queue.Queue()
+        self.source = None  # "spotify" | "soundcloud", deciso dal link caricato
         self.song_objs: list = []  # oggetti Song, indice allineato a state["songs"]
+        self.sc_meta: list = []  # dati SoundCloud, indice allineato a state["songs"]
+        self.folder = None
         self.downloader = None  # creato dal thread engine alla prima richiesta
         threading.Thread(target=self._engine, daemon=True).start()
 
@@ -149,8 +229,15 @@ class Session:
                     self._do_download()
                 elif kind == "choose":
                     self._do_choose(arg)
+                elif kind == "direct":
+                    self._do_direct(arg)
             except Exception as exc:  # errore imprevisto: mostralo nella UI
                 self._set(phase="error", message=f"{type(exc).__name__}: {exc}")
+
+    def _sc_file(self, i):
+        """Percorso dell'MP3 di un brano SoundCloud."""
+        name = _sanitize(soundcloud_source.file_stem(self.sc_meta[i]))
+        return self.folder / f"{name}.mp3"
 
     def _get_downloader(self):
         if self.downloader is None:
@@ -161,8 +248,14 @@ class Session:
         return self.downloader
 
     def _search(self, url: str):
-        """Come Spotdl.search, ma sul client Spotify condiviso."""
-        from spotdl.utils.search import parse_query
+        """Elenco dei brani dal client Spotify condiviso.
+
+        Usa get_simple_songs e non parse_query: quest'ultimo ricarica ogni
+        brano con 3 richieste in più (traccia, artista, album) solo per
+        generi, etichetta e copyright, e rende il caricamento lentissimo
+        sulle playlist lunghe (oltre a restituire i brani in ordine sparso).
+        """
+        from spotdl.utils.search import get_simple_songs
 
         s = self.downloader.settings
         self._set(message="In coda: aspetto la ricerca di un'altra scheda…")
@@ -170,14 +263,83 @@ class Session:
             if self.closed:
                 return []
             self._set(message="Recupero l'elenco dei brani da Spotify…")
-            return parse_query(
-                query=[url],
-                threads=s["threads"],
+            songs = get_simple_songs(
+                [url],
                 use_ytm_data=s["ytm_data"],
                 playlist_numbering=s["playlist_numbering"],
                 album_type=s["album_type"],
                 playlist_retain_track_cover=s["playlist_retain_track_cover"],
             )
+        # brani ancora senza dati essenziali per i tag: ricaricamento completo
+        # da Spotify, solo per loro (come faceva parse_query per tutti)
+        incomplete = [
+            i
+            for i, song in enumerate(songs)
+            if not (song.date and song.album_name and song.cover_url)
+        ]
+        if incomplete and not self.closed:
+            from spotdl.utils.search import reinit_song
+
+            self._set(message=f"Completo i dati di {len(incomplete)} brani…")
+            with _search_lock, ThreadPoolExecutor(max_workers=THREADS) as pool:
+                fixed = pool.map(
+                    lambda i: _try(reinit_song, songs[i]),
+                    incomplete,
+                )
+                for i, song in zip(incomplete, fixed):
+                    if song is not None:
+                        songs[i] = song
+        # etichetta, totale tracce e dischi stanno solo nei dati dell'album:
+        # una richiesta per album (non tre per brano come parse_query)
+        album_ids = list(
+            dict.fromkeys(
+                song.album_id
+                for song in songs
+                if song.album_id
+                and (song.publisher is None or song.tracks_count is None)
+            )
+        )
+        if album_ids and not self.closed:
+            from spotdl.utils.spotify import SpotifyClient
+
+            client = SpotifyClient()
+            self._set(message=f"Recupero i dati di {len(album_ids)} album…")
+            albums = {}
+            with _search_lock:
+                # secondo giro più piano per gli album rifiutati: oltre ~8
+                # richieste in parallelo il client gratuito inizia a fallire
+                for workers in (ALBUM_THREADS, 2):
+                    todo = [a for a in album_ids if not albums.get(a)]
+                    if not todo or self.closed:
+                        break
+                    with ThreadPoolExecutor(max_workers=workers) as pool:
+                        albums.update(
+                            zip(todo, pool.map(lambda a: _try(client.album, a), todo))
+                        )
+            for song in songs:
+                album = albums.get(song.album_id)
+                if not album:
+                    continue
+                if song.publisher is None:
+                    song.publisher = album.get("label") or ""
+                if song.tracks_count is None:
+                    song.tracks_count = album.get("total_tracks")
+                try:
+                    song.disc_count = int(album["tracks"]["items"][-1]["disc_number"])
+                except (KeyError, IndexError, TypeError, ValueError):
+                    pass
+        # campi ancora vuoti: valori neutri perché la scrittura dei tag ID3
+        # non trovi None
+        for song in songs:
+            if song.publisher is None:
+                song.publisher = ""
+            if song.isrc is None:
+                song.isrc = ""
+            if song.genres is None:
+                song.genres = []
+            if song.disc_count is None:
+                song.disc_count = song.disc_number or 1
+        return songs
 
     def _expected_file(self, song):
         """Percorso in cui spotdl salva (o ha già salvato) il brano."""
@@ -195,6 +357,9 @@ class Session:
             self.state["phase"] = "loading"
             self.state["message"] = "Recupero l'elenco dei brani da Spotify…"
 
+        if soundcloud_source.is_soundcloud_url(url):
+            return self._do_load_sc(url)
+        self.source = "spotify"
         dl = self._get_downloader()
         songs = self._search(url)
         if self.closed:
@@ -205,6 +370,7 @@ class Session:
         playlist_name = _sanitize(songs[0].list_name or "Playlist")
         folder = DOWNLOADS_DIR / playlist_name
         folder.mkdir(parents=True, exist_ok=True)
+        self.folder = folder
         dl.settings["output"] = str(folder / "{artists} - {title}.{output-ext}")
 
         entries = []
@@ -231,6 +397,7 @@ class Session:
                 "name": playlist_name,
                 "url": url,
                 "cover": songs[0].cover_url,
+                "source": "spotify",
             }
             self.state["songs"] = entries
             self.state["total"] = len(entries)
@@ -238,6 +405,132 @@ class Session:
             self.state["folder"] = str(folder)
             self.state["phase"] = "ready"
             self.state["message"] = ""
+
+    def _do_load_sc(self, url: str):
+        self.source = "soundcloud"
+        self._set(message="Recupero l'elenco dei brani da SoundCloud…")
+        try:
+            name, cover, metas = soundcloud_source.load(url)
+        except soundcloud_source.SoundCloudError as exc:
+            self._set(phase="error", message=str(exc))
+            return
+        if self.closed:
+            return
+        if not metas:
+            self._set(phase="error", message="La playlist è vuota.")
+            return
+
+        playlist_name = _sanitize(name)
+        self.folder = DOWNLOADS_DIR / playlist_name
+        self.folder.mkdir(parents=True, exist_ok=True)
+        self.sc_meta = metas
+        self.song_objs = []
+
+        # da SoundCloud si scarica solo col free download: i brani senza
+        # restano esclusi, e un MP3 già presente conta solo se viene da lì
+        entries = []
+        for i, m in enumerate(metas):
+            expected = self._sc_file(i)
+            exists = expected.exists()
+            imported = exists and soundcloud_source.is_free_download_file(expected)
+            if not m["gate"]:
+                status = "skip"
+                note = m["problem"] or "nessun free download"
+            elif imported:
+                status, note = "done", "free download"
+            else:
+                status = "pending"
+                note = "c'è la versione stream: sostituiscila" if exists else ""
+            entries.append(
+                {
+                    "i": i,
+                    "name": m["title"],
+                    "artists": m["artist"],
+                    "duration": m["duration"],
+                    "cover": m["cover"],
+                    "status": status,
+                    "note": note,
+                    "file": str(expected) if imported else None,
+                    "candidates": None,
+                    "gate": m["gate"],
+                    "gate_kind": m["gate_kind"],
+                    "direct": bool(m["direct"]),
+                }
+            )
+        with self.lock:
+            self.state["playlist"] = {
+                "name": playlist_name,
+                "url": url,
+                "cover": cover,
+                "source": "soundcloud",
+            }
+            self.state["songs"] = entries
+            self.state["total"] = len(entries)
+            self.state["done"] = sum(e["status"] == "done" for e in entries)
+            self.state["free_total"] = sum(1 for e in entries if e["gate"])
+            self.state["folder"] = str(self.folder)
+            self.state["phase"] = "ready"
+            self.state["message"] = ""
+
+    def _do_direct(self, only):
+        """SoundCloud: scarica i brani con un link diretto (Dropbox/Drive)."""
+        self.stop.clear()
+        with self.lock:
+            todo = [
+                e["i"] for e in self.state["songs"]
+                if e["direct"] and e["status"] in ("pending", "error")
+                and (only is None or e["i"] == only)
+            ]
+            if not todo:
+                self.state["phase"] = "ready"
+                return
+            self.state["phase"] = "downloading"
+            self.state["message"] = ""
+            for i in todo:
+                self.state["songs"][i].update(status="queued", note="")
+        ffmpeg = _ensure_ffmpeg(lambda msg: self._set(message=msg))
+        failed = 0
+        for i in todo:
+            if self.stop.is_set() or self.closed:
+                break
+            with self.lock:
+                self.state["songs"][i].update(status="downloading", note="scarico il link diretto…")
+            tmp = Path(tempfile.mkdtemp(prefix=".direct-", dir=DOWNLOADS_DIR))
+            try:
+                raw = soundcloud_source.fetch_direct(
+                    self.sc_meta[i]["direct"], tmp, self.stop
+                )
+                dest = soundcloud_source.import_file(
+                    raw, self.sc_meta[i], self._sc_file(i), ffmpeg, check_duration=True
+                )
+                result = dict(status="done", file=str(dest), note="link diretto")
+            except soundcloud_source.SoundCloudError as exc:
+                result = dict(status="error", file=None, note=str(exc))
+            except Exception as exc:
+                result = dict(status="error", file=None,
+                              note=f"{type(exc).__name__}: {exc}")
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
+            failed += result["status"] == "error"
+            with self.lock:
+                self.state["songs"][i].update(result)
+                self._recount()
+        with self.lock:
+            for e in self.state["songs"]:
+                if e["status"] in ("queued", "downloading"):
+                    e["status"] = "pending"
+            self.state["phase"] = "ready"
+            self._recount()
+            self.state["message"] = (
+                f"{failed} link diretti non funzionano: usa il free download "
+                "e importa il file a mano." if failed else ""
+            )
+
+    def _recount(self):
+        """Contatori dello stato (da chiamare con self.lock preso)."""
+        songs = self.state["songs"]
+        self.state["done"] = sum(e["status"] == "done" for e in songs)
+        self.state["errors"] = sum(e["status"] == "error" for e in songs)
 
     def _download_indices(self, indices, success_note=""):
         """Scarica i brani indicati a blocchi paralleli, aggiornando lo stato."""
@@ -439,8 +732,12 @@ def api_load(sid):
         return jsonify(error="Scheda inesistente."), 404
     data = request.get_json(force=True, silent=True) or {}
     url = (data.get("url") or "").strip()
-    if "spotify.com" not in url and not url.startswith("spotify:"):
-        return jsonify(error="Inserisci un link Spotify valido."), 400
+    if not (
+        "spotify.com" in url
+        or url.startswith("spotify:")
+        or soundcloud_source.is_soundcloud_url(url)
+    ):
+        return jsonify(error="Inserisci un link Spotify o SoundCloud valido."), 400
     with s.lock:
         if s.state["phase"] in ("loading", "downloading"):
             return (
@@ -459,7 +756,39 @@ def api_download(sid):
     with s.lock:
         if s.state["phase"] not in ("ready", "done"):
             return jsonify(error="Carica prima una playlist."), 409
+        if s.source == "soundcloud":
+            return jsonify(
+                error="Da SoundCloud si scarica solo col free download: "
+                "apri il link del brano, completa il gate e poi importa il file."
+            ), 400
     s.jobs.put(("download", None))
+    return jsonify(ok=True)
+
+
+@app.post("/api/<sid>/direct")
+def api_direct(sid):
+    """SoundCloud: scarica da solo i brani con un link diretto (Dropbox/Drive)."""
+    s = _get_session(sid)
+    if s is None:
+        return jsonify(error="Scheda inesistente."), 404
+    data = request.get_json(force=True, silent=True) or {}
+    only = data.get("i")
+    with s.lock:
+        if s.source != "soundcloud" or s.state["phase"] != "ready":
+            return jsonify(error="Carica prima una playlist SoundCloud."), 409
+        songs = s.state["songs"]
+        if only is not None and (
+            not isinstance(only, int) or only < 0 or only >= len(songs)
+        ):
+            return jsonify(error="Brano inesistente."), 404
+        if not any(
+            e["direct"] and e["status"] in ("pending", "error")
+            and (only is None or e["i"] == only)
+            for e in songs
+        ):
+            return jsonify(error="Nessun link diretto da scaricare."), 400
+        s.state["phase"] = "downloading"  # evita doppi avvii prima dell'engine
+    s.jobs.put(("direct", only))
     return jsonify(ok=True)
 
 
@@ -479,6 +808,50 @@ def api_choose(sid):
             return jsonify(error="Scelta non valida."), 400
         entry.update(status="queued", note="")
     s.jobs.put(("choose", (i, url)))
+    return jsonify(ok=True)
+
+
+@app.post("/api/<sid>/import/<int:i>")
+def api_import(sid, i: int):
+    """File di un free download (dopo il gate) → MP3 con i tag del brano."""
+    s = _get_session(sid)
+    if s is None:
+        return jsonify(error="Scheda inesistente."), 404
+    upload = request.files.get("file")
+    if upload is None or not upload.filename:
+        return jsonify(error="Nessun file ricevuto."), 400
+    with s.lock:
+        if s.source != "soundcloud" or i < 0 or i >= len(s.state["songs"]):
+            return jsonify(error="Brano inesistente."), 404
+        entry = s.state["songs"][i]
+        if not entry.get("gate"):
+            return jsonify(error="Questo brano non ha un free download."), 400
+        if entry["status"] in ("queued", "downloading"):
+            return jsonify(error="Sto già importando questo brano."), 409
+        before = {k: entry[k] for k in ("status", "note")}
+        entry.update(status="downloading", note="importo il file…")
+    tmp = Path(tempfile.mkdtemp(prefix=".upload-", dir=DOWNLOADS_DIR))
+    try:
+        src = tmp / ("file" + Path(upload.filename).suffix.lower())
+        upload.save(src)
+        ffmpeg = _ensure_ffmpeg(lambda msg: None)
+        dest = soundcloud_source.import_file(src, s.sc_meta[i], s._sc_file(i), ffmpeg)
+    except soundcloud_source.SoundCloudError as exc:
+        with s.lock:
+            entry.update(before)
+        return jsonify(error=str(exc)), 400
+    except Exception as exc:
+        with s.lock:
+            entry.update(before)
+        return jsonify(error=f"Importazione fallita: {exc}"), 500
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    with s.lock:
+        entry.update(
+            status="done", file=str(dest), note="free download", candidates=None
+        )
+        s.state["done"] = sum(e["status"] == "done" for e in s.state["songs"])
+        s.state["errors"] = sum(e["status"] == "error" for e in s.state["songs"])
     return jsonify(ok=True)
 
 
