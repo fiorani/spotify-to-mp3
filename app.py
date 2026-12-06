@@ -1033,7 +1033,39 @@ def api_open_folder(sid):
     return jsonify(ok=True)
 
 
+def _start_gate_dl() -> subprocess.Popen | None:
+    """Avvia sc-gate-dl in background se bun è disponibile e non gira già."""
+    if sc_gate_dl_client.is_available():
+        return None
+    bun = shutil.which("bun")
+    if not bun:
+        print("  ⚠  bun non trovato: sc-gate-dl non avviato automaticamente.")
+        return None
+    gate_dir = BASE_DIR / "sc-gate-dl"
+    if not (gate_dir / "package.json").exists():
+        return None
+    proc = subprocess.Popen(
+        [bun, "run", "."],
+        cwd=gate_dir,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    # Aspetta fino a 8 s che il server risponda.
+    import time
+    for _ in range(16):
+        time.sleep(0.5)
+        if sc_gate_dl_client.is_available():
+            print("  ✓  sc-gate-dl avviato (gate SoundCloud attivo).")
+            return proc
+    print("  ⚠  sc-gate-dl avviato ma non ancora raggiungibile.")
+    return proc
+
+
 if __name__ == "__main__":
     DOWNLOADS_DIR.mkdir(exist_ok=True)
+    _gate_proc = _start_gate_dl()
+    import atexit
+    if _gate_proc is not None:
+        atexit.register(_gate_proc.terminate)
     print(f"\n  ♫  Spotify → MP3 attivo su http://127.0.0.1:{PORT}\n")
     app.run(host="127.0.0.1", port=PORT, threaded=True)
