@@ -143,6 +143,33 @@ def _cookie_settings() -> dict:
         return cfg
 
 
+def _fill_defaults(song):
+    """Valori neutri per i campi che Spotify non ha dato.
+
+    I None fanno crashare la scrittura dei tag ID3; inoltre se manca uno fra
+    genres, disc_count, tracks_count, track_number, album_id, album_artist,
+    spotdl rilegge il brano da Spotify prima di scaricarlo (reinit_song) e,
+    se Spotify rifiuta («Could not get session», dopo molte richieste), il
+    brano fallisce senza nemmeno cercarlo su YouTube.
+    """
+    if song.publisher is None:
+        song.publisher = ""
+    if song.isrc is None:
+        song.isrc = ""
+    if song.genres is None:
+        song.genres = []
+    if song.disc_count is None:
+        song.disc_count = song.disc_number or 1
+    if song.track_number is None:
+        song.track_number = 1
+    if song.tracks_count is None:
+        song.tracks_count = song.track_number
+    if song.album_id is None:
+        song.album_id = ""
+    if song.album_artist is None:
+        song.album_artist = song.artists[0] if song.artists else ""
+
+
 def _ext_path(path: Path) -> Path:
     """File della versione extended: stesso nome con « (Extended Mix)»."""
     return path.with_name(path.stem + extended.EXT_SUFFIX + path.suffix)
@@ -418,17 +445,8 @@ class Session:
                     song.disc_count = int(album["tracks"]["items"][-1]["disc_number"])
                 except (KeyError, IndexError, TypeError, ValueError):
                     pass
-        # campi ancora vuoti: valori neutri perché la scrittura dei tag ID3
-        # non trovi None
         for song in songs:
-            if song.publisher is None:
-                song.publisher = ""
-            if song.isrc is None:
-                song.isrc = ""
-            if song.genres is None:
-                song.genres = []
-            if song.disc_count is None:
-                song.disc_count = song.disc_number or 1
+            _fill_defaults(song)
         return songs
 
     def _expected_file(self, song):
