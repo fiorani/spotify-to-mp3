@@ -11,6 +11,7 @@ import os
 import queue
 import tempfile
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -22,6 +23,7 @@ from pathlib import Path
 
 from flask import Flask, jsonify, render_template, request, send_file
 
+import extended
 import soundcloud_source
 import sc_gate_dl_client
 
@@ -55,6 +57,7 @@ def _blank_state():
         "done": 0,
         "errors": 0,
         "free_total": 0,  # SoundCloud: brani che hanno un free download
+        "extended": False,  # Spotify: ultimo download con preferenza extended
     }
 
 
@@ -80,20 +83,102 @@ def _js_runtime_args() -> str:
     return ""
 
 
-def _downloader_settings() -> dict:
+COOKIES_FILE = BASE_DIR / "cookies.txt"
+# Profilo Chrome con un login YouTube che funziona per i video vietati ai
+# minori (provato il 2026-12-06: col profilo Default YouTube risponde con una
+# pagina che yt-dlp non sa leggere, KeyError INNERTUBE_CONTEXT).
+YT_COOKIES_DEFAULT = "chrome:Profile 1"
+_YT_LOGIN_COOKIES = {"LOGIN_INFO", "SAPISID", "__Secure-3PSID", "SID"}
+_cookie_lock = threading.Lock()
+_cookie_cfg = None  # calcolata una volta per processo
+
+
+def _cookie_settings() -> dict:
+    """Cookie di YouTube per i video che chiedono il login (vietati ai minori,
+    controllo anti-bot «Please sign in»).
+
+    Ordine: un file cookies.txt nella cartella del progetto (formato Netscape),
+    altrimenti i cookie del browser in YT_COOKIES_BROWSER, nel formato di
+    yt-dlp «browser[:profilo]» (default YT_COOKIES_DEFAULT; "none" per
+    disattivare). Il browser si usa solo se i cookie si leggono
+    davvero e contengono un login YouTube: se macOS nega l'accesso, yt-dlp
+    fallirebbe su TUTTI i download, quindi in quel caso si va avanti senza.
+    """
+    global _cookie_cfg
+    with _cookie_lock:
+        if _cookie_cfg is not None:
+            return _cookie_cfg
+        cfg, msg = {}, ""
+        browser = os.environ.get("YT_COOKIES_BROWSER", YT_COOKIES_DEFAULT).strip()
+        if COOKIES_FILE.is_file():
+            cfg = {"cookie_file": str(COOKIES_FILE)}
+            msg = (f"cookie YouTube da {COOKIES_FILE.name} "
+                   "(solo per ritentare i brani falliti)")
+        elif browser and browser.lower() != "none":
+            try:
+                from yt_dlp.cookies import extract_cookies_from_browser
+
+                name, _, profile = browser.partition(":")
+                jar = extract_cookies_from_browser(
+                    name.lower(), profile or None
+                )
+                logged = any(
+                    c.domain.endswith("youtube.com") and c.name in _YT_LOGIN_COOKIES
+                    for c in jar
+                )
+                if logged:
+                    cfg = {
+                        "browser_args": "--cookies-from-browser "
+                        + shlex.quote(browser)
+                    }
+                    msg = (f"cookie YouTube da {browser} "
+                           "(solo per ritentare i brani falliti)")
+                else:
+                    msg = f"nessun login YouTube in {browser}: niente cookie"
+            except Exception as exc:
+                msg = f"cookie di {browser} non leggibili ({exc}): niente cookie"
+        _cookie_cfg = cfg
+        if msg:
+            print(f"  ♫  {msg}", flush=True)
+        return cfg
+
+
+def _ext_path(path: Path) -> Path:
+    """File della versione extended: stesso nome con « (Extended Mix)»."""
+    return path.with_name(path.stem + extended.EXT_SUFFIX + path.suffix)
+
+
+# pause fra le richieste quando si usa l'account YouTube: senza, centinaia di
+# download di fila fanno scattare «Your account has been rate-limited by
+# YouTube for up to an hour» (successo il 2026-12-07)
+COOKIE_SLEEP_ARGS = "--sleep-requests 1 --sleep-interval 3 --max-sleep-interval 8"
+
+
+def _downloader_settings(with_cookies: bool = False) -> dict:
+    """Impostazioni di spotdl. Di norma SENZA cookie: l'account YouTube si usa
+    solo per ritentare i brani falliti (vietati ai minori, «Please sign in»)."""
     from spotdl.utils.ffmpeg import get_ffmpeg_path
 
+    cookies = _cookie_settings() if with_cookies else {}
+    yt_args = " ".join(
+        a for a in (
+            _js_runtime_args(),
+            cookies.get("browser_args", ""),
+            COOKIE_SLEEP_ARGS if cookies else "",
+        ) if a
+    )
     return {
+        "cookie_file": cookies.get("cookie_file"),
         "output": str(DOWNLOADS_DIR / "{artists} - {title}.{output-ext}"),
         "format": "mp3",
         "bitrate": "320k",
-        "threads": THREADS,
+        "threads": 1 if cookies else THREADS,
         "overwrite": "skip",
         "simple_tui": True,
         "print_errors": True,
         "lyrics_providers": [],
         "audio_providers": ["youtube-music", "youtube"],
-        "yt_dlp_args": _js_runtime_args(),
+        "yt_dlp_args": yt_args,
         "ffmpeg": str(get_ffmpeg_path() or "ffmpeg"),
     }
 
@@ -201,6 +286,8 @@ class Session:
         self.sc_meta: list = []  # dati SoundCloud, indice allineato a state["songs"]
         self.folder = None
         self.downloader = None  # creato dal thread engine alla prima richiesta
+        self.cookie_downloader = None  # col login YouTube, solo per i ritentativi
+        self.extended = False  # Spotify: preferire la versione «Extended Mix»
         threading.Thread(target=self._engine, daemon=True).start()
 
     def _set(self, **kwargs):
@@ -227,7 +314,7 @@ class Session:
                 if kind == "load":
                     self._do_load(arg)
                 elif kind == "download":
-                    self._do_download()
+                    self._do_download(arg)
                 elif kind == "choose":
                     self._do_choose(arg)
                 elif kind == "direct":
@@ -380,6 +467,11 @@ class Session:
         for i, song in enumerate(songs):
             expected = self._expected_file(song)
             exists = expected is not None and expected.exists()
+            ext_note = ""
+            if not exists and expected is not None:
+                ext_file = _ext_path(expected)
+                if ext_file.exists():
+                    expected, exists, ext_note = ext_file, True, " (extended)"
             entries.append(
                 {
                     "i": i,
@@ -388,7 +480,7 @@ class Session:
                     "duration": int(song.duration or 0),
                     "cover": song.cover_url,
                     "status": "done" if exists else "pending",
-                    "note": "già presente" if exists else "",
+                    "note": "già presente" + ext_note if exists else "",
                     "file": str(expected) if exists else None,
                     "candidates": None,
                 }
@@ -602,9 +694,101 @@ class Session:
         self.state["done"] = sum(e["status"] == "done" for e in songs)
         self.state["errors"] = sum(e["status"] == "error" for e in songs)
 
-    def _download_indices(self, indices, success_note=""):
-        """Scarica i brani indicati a blocchi paralleli, aggiornando lo stato."""
-        dl = self.downloader
+    def _get_cookie_downloader(self):
+        """Downloader col login YouTube (cookies.txt / browser), o None."""
+        if not _cookie_settings():
+            return None
+        if self.cookie_downloader is None:
+            from spotdl.download.downloader import Downloader
+
+            self.cookie_downloader = Downloader(
+                settings=_downloader_settings(with_cookies=True)
+            )
+        self.cookie_downloader.settings["output"] = self.downloader.settings["output"]
+        return self.cookie_downloader
+
+    def _run_spotdl(self, dl, idxs):
+        try:
+            results = dl.download_multiple_songs([self.song_objs[i] for i in idxs])
+        except Exception as exc:
+            results = [(None, None)] * len(idxs)
+            self._set(message=f"Errore durante il download: {exc}")
+        out = {}
+        for i, (_, path) in zip(idxs, results):
+            if path is None:
+                expected = self._expected_file(self.song_objs[i])
+                if expected is not None and expected.exists():
+                    path = expected
+            out[i] = Path(path) if path else None
+        return out
+
+    def _dl_songs(self, idxs):
+        """Scarica con spotdl i brani indicati: [(indice, percorso o None)].
+
+        Prima senza account YouTube; i falliti si ritentano uno alla volta
+        col login (cookie), che serve solo ai video vietati ai minori o
+        bloccati dall'anti-bot.
+        """
+        if not idxs:
+            return []
+        out = self._run_spotdl(self.downloader, idxs)
+        failed = [i for i in idxs if out[i] is None]
+        cookie_dl = self._get_cookie_downloader() if failed else None
+        for i in failed if cookie_dl else []:
+            if self.stop.is_set() or self.closed:
+                break
+            out.update(self._run_spotdl(cookie_dl, [i]))
+        return [(i, out[i]) for i in idxs]
+
+    def _find_extended(self, i):
+        """Versione «Extended Mix» di un brano Spotify.
+
+        ("youtube", url) da scaricare con spotdl, oppure ("soundcloud", file)
+        già scaricato da un free download diretto (Dropbox/Drive), oppure None.
+        """
+        song = self.song_objs[i]
+        if song.download_url:  # scelta manuale: non cercare altro
+            return None
+        url = extended.search_youtube(self.downloader.audio_providers, song)
+        if url:
+            return ("youtube", url)
+        meta = extended.search_soundcloud(song)
+        expected = self._expected_file(song)
+        if not meta or expected is None or self.stop.is_set():
+            return None
+        dest = _ext_path(expected)
+        tmp = Path(tempfile.mkdtemp(prefix=".ext-", dir=DOWNLOADS_DIR))
+        try:
+            raw = soundcloud_source.fetch_direct(meta["direct"], tmp, self.stop)
+            tags = {  # tag Spotify, come per i brani scaricati da YouTube
+                "title": song.name,
+                "artist": ", ".join(song.artists),
+                "album": song.album_name,
+                "date": song.date,
+                "genre": None,
+                "label": song.publisher or None,
+                "isrc": song.isrc or None,
+                "url": meta["url"],
+                "cover": song.cover_url,
+                "duration": meta["duration"],
+                "gate": None,
+            }
+            soundcloud_source.import_file(
+                raw, tags, dest, _ensure_ffmpeg(lambda msg: None),
+                check_duration=True,
+            )
+            return ("soundcloud", dest)
+        except Exception:
+            return None
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def _download_indices(self, indices, success_note="", prefer_extended=False):
+        """Scarica i brani indicati a blocchi paralleli, aggiornando lo stato.
+
+        Con prefer_extended cerca prima la versione «Extended Mix» di ogni
+        brano; se non c'è (o non si scarica) prende la versione normale.
+        """
         for start in range(0, len(indices), CHUNK_SIZE):
             if self.stop.is_set():
                 break
@@ -612,23 +796,52 @@ class Session:
             with self.lock:
                 for i in chunk:
                     self.state["songs"][i]["status"] = "downloading"
-            try:
-                results = dl.download_multiple_songs(
-                    [self.song_objs[i] for i in chunk]
-                )
-            except Exception as exc:
-                results = [(self.song_objs[i], None) for i in chunk]
-                self._set(message=f"Errore durante il download: {exc}")
+                    if prefer_extended:
+                        self.state["songs"][i]["note"] = "cerco l'extended mix…"
+            notes, ready = {}, {}
+            if prefer_extended:
+                with ThreadPoolExecutor(max_workers=len(chunk)) as pool:
+                    found = list(
+                        pool.map(lambda i: _try(self._find_extended, i), chunk)
+                    )
+                for i, hit in zip(chunk, found):
+                    if hit and hit[0] == "youtube":
+                        self.song_objs[i].download_url = hit[1]
+                        notes[i] = "extended mix"
+                    elif hit:
+                        ready[i] = hit[1]
+                        notes[i] = "extended mix, SoundCloud"
+                    else:
+                        notes[i] = "normale"
+            todo = [i for i in chunk if i not in ready]
+            results = dict(self._dl_songs(todo))
+            # extended trovato ma non scaricabile: si ripiega sulla normale
+            retry = [
+                i for i in todo
+                if results.get(i) is None and notes.get(i) == "extended mix"
+            ]  # (dopo il ripiego la nota diventa «normale»)
+            for i in retry:
+                self.song_objs[i].download_url = None
+                notes[i] = "normale"
+            results.update(self._dl_songs(retry))
+            for i in todo:
+                path = results.get(i)
+                if path is not None and notes.get(i) == "extended mix":
+                    dest = _ext_path(path)
+                    try:
+                        path.replace(dest)
+                        results[i] = dest
+                    except OSError:
+                        pass  # resta col nome normale
+            results.update(ready)
             with self.lock:
-                for i, (song, path) in zip(chunk, results):
-                    if path is None:
-                        expected = self._expected_file(song)
-                        if expected is not None and expected.exists():
-                            path = expected
+                for i in chunk:
+                    path = results.get(i)
                     entry = self.state["songs"][i]
                     if path is not None:
                         entry.update(
-                            status="done", file=str(path), note=success_note
+                            status="done", file=str(path),
+                            note=notes.get(i, success_note),
                         )
                     else:
                         entry.update(
@@ -636,17 +849,14 @@ class Session:
                             file=None,
                             note="non trovato o download fallito",
                         )
-                self.state["done"] = sum(
-                    e["status"] == "done" for e in self.state["songs"]
-                )
-                self.state["errors"] = sum(
-                    e["status"] == "error" for e in self.state["songs"]
-                )
+                self._recount()
 
-    def _do_download(self):
-        dl = self._get_downloader()
+    def _do_download(self, prefer_extended=False):
+        self._get_downloader()
         self.stop.clear()
+        self.extended = bool(prefer_extended)
         with self.lock:
+            self.state["extended"] = self.extended
             todo = [
                 e["i"] for e in self.state["songs"] if e["status"] != "done"
             ]
@@ -657,7 +867,7 @@ class Session:
                     status="queued", note="", file=None, candidates=None
                 )
 
-        self._download_indices(todo)
+        self._download_indices(todo, prefer_extended=self.extended)
 
         # Per i brani ancora in errore: propone i risultati della ricerca
         # su YouTube e lascia scegliere all'utente la versione giusta.
@@ -831,7 +1041,8 @@ def api_download(sid):
                 error="Da SoundCloud si scarica solo col free download: "
                 "apri il link del brano, completa il gate e poi importa il file."
             ), 400
-    s.jobs.put(("download", None))
+    data = request.get_json(force=True, silent=True) or {}
+    s.jobs.put(("download", bool(data.get("extended"))))
     return jsonify(ok=True)
 
 
@@ -1068,4 +1279,5 @@ if __name__ == "__main__":
     if _gate_proc is not None:
         atexit.register(_gate_proc.terminate)
     print(f"\n  ♫  Spotify → MP3 attivo su http://127.0.0.1:{PORT}\n")
+    _cookie_settings()  # subito, così l'esito dei cookie si vede nel terminale
     app.run(host="127.0.0.1", port=PORT, threaded=True)

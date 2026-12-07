@@ -4,3 +4,4 @@ __pycache__/
 *.zip
 .DS_Store
 sc-gate-dl/
+cookies.txt

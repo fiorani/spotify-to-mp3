@@ -42,6 +42,9 @@ button{border:0;border-radius:10px;padding:13px 18px;font-size:14px;font-weight:
   cursor:pointer;background:#333;color:#fff;white-space:nowrap}
 button:hover:not(:disabled){filter:brightness(1.15)}
 button.primary{background:var(--green);color:#000}
+select.mode{border:0;border-radius:10px;padding:0 14px;font-size:14px;font-weight:600;
+  background:#333;color:#fff;cursor:pointer}
+select.mode:disabled{opacity:.45;cursor:default}
 button:disabled{opacity:.45;cursor:default}
 .banner{display:none;margin-top:14px;padding:12px 14px;border-radius:10px;
   background:#3a1d1d;color:#ffb4b4;font-size:14px}
@@ -130,6 +133,10 @@ a.dl:hover{text-decoration:underline}
         </div>
       </div>
       <div class="actions">
+        <select class="mode" title="Normale: la versione della playlist. Extended mix: cerca prima la versione estesa (YouTube, o SoundCloud col download diretto) e, se non c'è, scarica la normale">
+          <option value="normal">Versione normale</option>
+          <option value="extended">Extended mix</option>
+        </select>
         <button class="btnDl primary">Scarica tutto in MP3</button>
         <button class="btnStop" style="display:none">Ferma</button>
         <button class="btnNext primary" style="display:none"
@@ -211,6 +218,9 @@ class Tab {
       e => { if(e.key === "Enter") this.loadPl(); });
     this.q(".btnLoad").addEventListener("click", () => this.loadPl());
     this.q(".btnDl").addEventListener("click", () => this.startDl());
+    this.q(".mode").value = localStorage.getItem("searchMode") || "normal";
+    this.q(".mode").addEventListener("change",
+      () => localStorage.setItem("searchMode", this.q(".mode").value));
     this.q(".btnStop").addEventListener("click", () => this.stopDl());
     this.q(".btnDirect").addEventListener("click", () => this.startDirect());
     this.q(".btnGateDl").addEventListener("click", () => this.startGateDl());
@@ -270,7 +280,8 @@ class Tab {
   async startDl(){
     try{
       this.note(); this.hist = [];
-      await post(`/api/${this.sid}/download`);
+      await post(`/api/${this.sid}/download`,
+        {extended: this.q(".mode").value === "extended"});
       this.refresh();
     }catch(e){ this.note(e.message); }
   }
@@ -383,6 +394,9 @@ class Tab {
     this.q(".btnGateDl").disabled = dling;
     this.q(".btnGateDl").textContent = "Scarica i gate (" + nGate + ")";
     this.q(".btnDl").style.display = dling || sc ? "none" : "";
+    this.q(".mode").style.display = sc ? "none" : "";
+    this.q(".mode").disabled = dling;
+    if(dling) this.q(".mode").value = st.extended ? "extended" : "normal";
     this.q(".btnStop").style.display = dling ? "" : "none";
     this.q(".btnDl").disabled = remaining === 0 && !st.errors;
     this.q(".btnDl").textContent =
