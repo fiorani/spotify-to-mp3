@@ -58,6 +58,7 @@ def _blank_state():
         "errors": 0,
         "free_total": 0,  # SoundCloud: brani che hanno un free download
         "extended": False,  # Spotify: ultimo download con preferenza extended
+        "load_id": 0,  # cambia a ogni caricamento: la pagina rifà l'elenco
     }
 
 
@@ -170,11 +171,6 @@ def _fill_defaults(song):
         song.album_artist = song.artists[0] if song.artists else ""
 
 
-def _ext_path(path: Path) -> Path:
-    """File della versione extended: stesso nome con « (Extended Mix)»."""
-    return path.with_name(path.stem + extended.EXT_SUFFIX + path.suffix)
-
-
 # pause fra le richieste quando si usa l'account YouTube: senza, centinaia di
 # download di fila fanno scattare «Your account has been rate-limited by
 # YouTube for up to an hour» (successo il 2026-12-07)
@@ -252,7 +248,58 @@ def _ensure_spotify(status_cb):
             use_official_api=False,
         )
         _keep_playlist_albums()
+        _keep_download_reasons()
         _spotify_ready = True
+
+
+def _keep_download_reasons():
+    """spotdl riduce ogni errore di yt-dlp a «YT-DLP download error»: qui si
+    aggiunge la causa vera, che finisce nel terminale e nella pagina."""
+    from spotdl.providers.audio.base import AudioProvider, AudioProviderError
+
+    original = AudioProvider.get_download_metadata
+    if getattr(original, "keeps_reason", False):
+        return
+
+    def with_reason(self, url, download=False):
+        try:
+            return original(self, url, download=download)
+        except AudioProviderError as exc:
+            if exc.__cause__ is None:
+                raise
+            raise AudioProviderError(f"{exc}: {exc.__cause__}") from exc.__cause__
+
+    with_reason.keeps_reason = True
+    AudioProvider.get_download_metadata = with_reason
+
+
+# (testo cercato nell'errore, spiegazione per la pagina): vale la prima trovata
+_REASONS = (
+    (r"no results found", "nessun risultato su YouTube"),
+    (r"rate.?limit|http error 429|too many requests",
+     "YouTube ha messo un limite temporaneo: riprova tra un'ora"),
+    (r"confirm your age|age.restricted|inappropriate for some users",
+     "video vietato ai minori: serve il login YouTube"),
+    (r"not a bot|sign in|log in", "YouTube chiede il login"),
+    (r"http error 403|signature|\bnsig\b|challenge|requested format is not available",
+     "YouTube ha rifiutato il download: prova ad aggiornare yt-dlp"),
+    (r"timed? ?out|failed to resolve|connection|urlopen|network|\bssl\b",
+     "problema di connessione"),
+    (r"unavailable|not available|private video|removed|terminated",
+     "video non disponibile"),
+    (r"could not get session", "Spotify non risponde: riprova tra poco"),
+    (r"ffmpegerror", "conversione in MP3 fallita"),
+    (r"metadataerror", "scrittura dei tag fallita"),
+)
+
+
+def _explain(error: str) -> str:
+    """Motivo di un download fallito, in parole semplici."""
+    for pattern, text in _REASONS:
+        if re.search(pattern, error or "", re.I):
+            return text
+    error = " ".join((error or "").split())
+    return f"download fallito: {error[:140]}" if error else "download fallito"
 
 
 def _keep_playlist_albums():
@@ -315,6 +362,10 @@ class Session:
         self.downloader = None  # creato dal thread engine alla prima richiesta
         self.cookie_downloader = None  # col login YouTube, solo per i ritentativi
         self.extended = False  # Spotify: preferire la versione «Extended Mix»
+        self.manual: set = set()  # brani col video scelto a mano dall'utente
+        self.keep: dict = {}  # già scaricati, in cerca dell'altra versione
+        self.reasons: dict = {}  # indice -> motivo dell'ultimo fallimento
+        self.loads = 0
         threading.Thread(target=self._engine, daemon=True).start()
 
     def _set(self, **kwargs):
@@ -339,9 +390,9 @@ class Session:
                 break
             try:
                 if kind == "load":
-                    self._do_load(arg)
+                    self._do_load(*arg)
                 elif kind == "download":
-                    self._do_download(arg)
+                    self._do_download(*arg)
                 elif kind == "choose":
                     self._do_choose(arg)
                 elif kind == "direct":
@@ -349,6 +400,8 @@ class Session:
                 elif kind == "gate-dl":
                     self._do_gate_dl(arg)
             except Exception as exc:  # errore imprevisto: mostralo nella UI
+                with self.lock:
+                    self._unstick(range(len(self.state["songs"])))
                 self._set(phase="error", message=f"{type(exc).__name__}: {exc}")
 
     def _sc_file(self, i):
@@ -449,26 +502,33 @@ class Session:
             _fill_defaults(song)
         return songs
 
-    def _expected_file(self, song):
+    def _template(self, ext=False) -> str:
+        """Nome dei file per spotdl; l'extended ha « (Extended Mix)» in fondo."""
+        suffix = extended.EXT_SUFFIX if ext else ""
+        return str(self.folder / ("{artists} - {title}" + suffix + ".{output-ext}"))
+
+    def _expected_file(self, song, ext=False):
         """Percorso in cui spotdl salva (o ha già salvato) il brano."""
         try:
             from spotdl.utils.formatter import create_file_name
 
-            template = self.downloader.settings["output"]
-            return Path(create_file_name(song, template, "mp3"))
+            return Path(create_file_name(song, self._template(ext), "mp3"))
         except Exception:
             return None
 
-    def _do_load(self, url: str):
+    def _do_load(self, url: str, prefer_extended=False):
+        self.loads += 1
+        self.manual, self.keep, self.reasons = set(), {}, {}
         with self.lock:
             self.state.update(_blank_state())
+            self.state["load_id"] = self.loads
             self.state["phase"] = "loading"
             self.state["message"] = "Recupero l'elenco dei brani da Spotify…"
 
         if soundcloud_source.is_soundcloud_url(url):
             return self._do_load_sc(url)
         self.source = "spotify"
-        dl = self._get_downloader()
+        self._get_downloader()
         songs = self._search(url)
         if self.closed:
             return
@@ -479,17 +539,17 @@ class Session:
         folder = DOWNLOADS_DIR / playlist_name
         folder.mkdir(parents=True, exist_ok=True)
         self.folder = folder
-        dl.settings["output"] = str(folder / "{artists} - {title}.{output-ext}")
 
         entries = []
         for i, song in enumerate(songs):
-            expected = self._expected_file(song)
-            exists = expected is not None and expected.exists()
-            ext_note = ""
-            if not exists and expected is not None:
-                ext_file = _ext_path(expected)
-                if ext_file.exists():
-                    expected, exists, ext_note = ext_file, True, " (extended)"
+            # fra i file già presenti vince la versione scelta nella pagina
+            file, version = None, None
+            for ext in (prefer_extended, not prefer_extended):
+                expected = self._expected_file(song, ext)
+                if expected is not None and expected.exists():
+                    file, version = expected, "extended" if ext else "normal"
+                    break
+            note = "già presente" if file else ""
             entries.append(
                 {
                     "i": i,
@@ -497,10 +557,15 @@ class Session:
                     "artists": ", ".join(song.artists),
                     "duration": int(song.duration or 0),
                     "cover": song.cover_url,
-                    "status": "done" if exists else "pending",
-                    "note": "già presente" + ext_note if exists else "",
-                    "file": str(expected) if exists else None,
+                    "status": "done" if file else "pending",
+                    "note": note + (", extended" if version == "extended" else ""),
+                    "file": str(file) if file else None,
                     "candidates": None,
+                    # versione del file: "normal", "extended" o None (assente,
+                    # oppure video scelto a mano: non si propone di cambiarla)
+                    "version": version,
+                    # inutile (ri)cercare l'extended di questo brano
+                    "no_ext": extended.is_extended(song.name),
                 }
             )
 
@@ -712,6 +777,35 @@ class Session:
         self.state["done"] = sum(e["status"] == "done" for e in songs)
         self.state["errors"] = sum(e["status"] == "error" for e in songs)
 
+    def _unstick(self, indices):
+        """Brani rimasti a metà: di nuovo in attesa, o alla versione che c'era
+        già (da chiamare con self.lock preso)."""
+        for i in indices:
+            e = self.state["songs"][i]
+            if e["status"] in ("queued", "downloading"):
+                e.update(self.keep.get(i) or {"status": "pending", "note": ""})
+        self._recount()
+
+    def _summary(self) -> str:
+        """Cosa resta da fare dopo un download (con self.lock preso)."""
+        choices = sum(e["status"] == "choice" for e in self.state["songs"])
+        errors = self.state["errors"]
+        parts = []
+        if choices:
+            parts.append(
+                ("1 brano non scaricato: scegli tu la versione giusta"
+                 if choices == 1 else
+                 f"{choices} brani non scaricati: scegli tu le versioni giuste")
+                + " dall'elenco qui sotto."
+            )
+        if errors:
+            parts.append(
+                ("1 brano in errore" if errors == 1 else f"{errors} brani in errore")
+                + ": il motivo è scritto sulla riga. "
+                "Premi «Riprova gli errori» per un nuovo tentativo."
+            )
+        return " ".join(parts)
+
     def _get_cookie_downloader(self):
         """Downloader col login YouTube (cookies.txt / browser), o None."""
         if not _cookie_settings():
@@ -722,41 +816,59 @@ class Session:
             self.cookie_downloader = Downloader(
                 settings=_downloader_settings(with_cookies=True)
             )
-        self.cookie_downloader.settings["output"] = self.downloader.settings["output"]
         return self.cookie_downloader
 
-    def _run_spotdl(self, dl, idxs):
+    def _run_spotdl(self, dl, idxs, ext=False):
+        """Un giro di spotdl: {indice: percorso o None}, motivi in self.reasons."""
+        dl.settings["output"] = self._template(ext)
+        dl.errors.clear()  # spotdl li accumula per sempre
+        crash = ""
         try:
             results = dl.download_multiple_songs([self.song_objs[i] for i in idxs])
         except Exception as exc:
             results = [(None, None)] * len(idxs)
-            self._set(message=f"Errore durante il download: {exc}")
+            crash = f"{type(exc).__name__}: {exc}"
         out = {}
         for i, (_, path) in zip(idxs, results):
+            song = self.song_objs[i]
             if path is None:
-                expected = self._expected_file(self.song_objs[i])
+                expected = self._expected_file(song, ext)
                 if expected is not None and expected.exists():
                     path = expected
             out[i] = Path(path) if path else None
+            if path is None:
+                error = next(
+                    (e for e in dl.errors if e.startswith(f"{song.url} - ")), crash
+                )
+                self.reasons[i] = _explain(error)
         return out
 
-    def _dl_songs(self, idxs):
-        """Scarica con spotdl i brani indicati: [(indice, percorso o None)].
+    def _dl_songs(self, idxs, ext=False):
+        """Scarica con spotdl i brani indicati: {indice: percorso o None}.
 
         Prima senza account YouTube; i falliti si ritentano uno alla volta
         col login (cookie), che serve solo ai video vietati ai minori o
-        bloccati dall'anti-bot.
+        bloccati dall'anti-bot. I doppioni (stesso file) si scaricano una volta.
         """
         if not idxs:
-            return []
-        out = self._run_spotdl(self.downloader, idxs)
-        failed = [i for i in idxs if out[i] is None]
+            return {}
+        first = {}  # file -> primo brano che lo scrive
+        same = {}
+        for i in idxs:
+            key = str(self._expected_file(self.song_objs[i], ext) or i)
+            same[i] = first.setdefault(key, i)
+        unique = list(first.values())
+        out = self._run_spotdl(self.downloader, unique, ext)
+        failed = [i for i in unique if out[i] is None]
         cookie_dl = self._get_cookie_downloader() if failed else None
         for i in failed if cookie_dl else []:
             if self.stop.is_set() or self.closed:
                 break
-            out.update(self._run_spotdl(cookie_dl, [i]))
-        return [(i, out[i]) for i in idxs]
+            out.update(self._run_spotdl(cookie_dl, [i], ext))
+        for i, j in same.items():
+            if out[j] is None:
+                self.reasons[i] = self.reasons.get(j, "")
+        return {i: out[j] for i, j in same.items()}
 
     def _find_extended(self, i):
         """Versione «Extended Mix» di un brano Spotify.
@@ -765,16 +877,15 @@ class Session:
         già scaricato da un free download diretto (Dropbox/Drive), oppure None.
         """
         song = self.song_objs[i]
-        if song.download_url:  # scelta manuale: non cercare altro
+        if i in self.manual:  # scelta manuale: non cercare altro
             return None
         url = extended.search_youtube(self.downloader.audio_providers, song)
         if url:
             return ("youtube", url)
         meta = extended.search_soundcloud(song)
-        expected = self._expected_file(song)
-        if not meta or expected is None or self.stop.is_set():
+        dest = self._expected_file(song, ext=True)
+        if not meta or dest is None or self.stop.is_set():
             return None
-        dest = _ext_path(expected)
         tmp = Path(tempfile.mkdtemp(prefix=".ext-", dir=DOWNLOADS_DIR))
         try:
             raw = soundcloud_source.fetch_direct(meta["direct"], tmp, self.stop)
@@ -805,7 +916,9 @@ class Session:
         """Scarica i brani indicati a blocchi paralleli, aggiornando lo stato.
 
         Con prefer_extended cerca prima la versione «Extended Mix» di ogni
-        brano; se non c'è (o non si scarica) prende la versione normale.
+        brano; se non c'è (o non si scarica) prende la versione normale. I
+        brani in self.keep hanno già un file: se l'altra versione non si trova
+        restano com'erano.
         """
         for start in range(0, len(indices), CHUNK_SIZE):
             if self.stop.is_set():
@@ -816,127 +929,125 @@ class Session:
                     self.state["songs"][i]["status"] = "downloading"
                     if prefer_extended:
                         self.state["songs"][i]["note"] = "cerco l'extended mix…"
-            notes, ready = {}, {}
+            for i in chunk:
+                self.reasons.pop(i, None)
+                if i not in self.manual:
+                    # spotdl ci lascia il link dell'ultimo download, che può
+                    # essere quello dell'altra versione
+                    self.song_objs[i].download_url = None
+            results, notes, searched = {}, {}, set()
             if prefer_extended:
                 with ThreadPoolExecutor(max_workers=len(chunk)) as pool:
                     found = list(
                         pool.map(lambda i: _try(self._find_extended, i), chunk)
                     )
+                on_youtube = []
                 for i, hit in zip(chunk, found):
                     if hit and hit[0] == "youtube":
                         self.song_objs[i].download_url = hit[1]
-                        notes[i] = "extended mix"
+                        on_youtube.append(i)
                     elif hit:
-                        ready[i] = hit[1]
+                        results[i] = hit[1]
                         notes[i] = "extended mix, SoundCloud"
-                    else:
-                        notes[i] = "normale"
-            todo = [i for i in chunk if i not in ready]
-            results = dict(self._dl_songs(todo))
-            # extended trovato ma non scaricabile: si ripiega sulla normale
-            retry = [
-                i for i in todo
-                if results.get(i) is None and notes.get(i) == "extended mix"
-            ]  # (dopo il ripiego la nota diventa «normale»)
-            for i in retry:
-                self.song_objs[i].download_url = None
-                notes[i] = "normale"
-            results.update(self._dl_songs(retry))
-            for i in todo:
-                path = results.get(i)
-                if path is not None and notes.get(i) == "extended mix":
-                    dest = _ext_path(path)
-                    try:
-                        path.replace(dest)
-                        results[i] = dest
-                    except OSError:
-                        pass  # resta col nome normale
-            results.update(ready)
+                    elif not self.stop.is_set():
+                        searched.add(i)  # cercato fino in fondo: non c'è
+                for i, path in self._dl_songs(on_youtube, ext=True).items():
+                    if path is not None:
+                        results[i] = path
+                        notes[i] = "extended mix"
+                    else:  # trovato ma non scaricabile: si ripiega sulla normale
+                        self.song_objs[i].download_url = None
+            is_ext = set(results)
+            normal = [
+                i for i in chunk
+                if i not in results and not (prefer_extended and i in self.keep)
+            ]
+            results.update(self._dl_songs(normal))
             with self.lock:
                 for i in chunk:
                     path = results.get(i)
                     entry = self.state["songs"][i]
+                    if i in searched:
+                        entry["no_ext"] = True
                     if path is not None:
                         entry.update(
-                            status="done", file=str(path),
-                            note=notes.get(i, success_note),
+                            status="done", file=str(path), candidates=None,
+                            note=notes.get(
+                                i, "normale" if prefer_extended else success_note
+                            ),
+                            version=(
+                                None if i in self.manual else
+                                "extended" if i in is_ext else "normal"
+                            ),
                         )
+                    elif i in self.keep:
+                        entry.update(self.keep[i])
+                        if i in searched:
+                            entry["note"] = "normale, extended non trovato"
                     else:
                         entry.update(
                             status="error",
                             file=None,
-                            note="non trovato o download fallito",
+                            note=self.reasons.get(i) or "download fallito",
                         )
                 self._recount()
 
-    def _do_download(self, prefer_extended=False):
+    def _do_download(self, prefer_extended=False, upgrade=False):
+        """Scarica i brani mancanti; con upgrade, invece, cerca l'altra versione
+        (extended o normale) di quelli già scaricati. I brani in attesa di una
+        scelta manuale non si toccano."""
         self._get_downloader()
-        self.stop.clear()
         self.extended = bool(prefer_extended)
+        want = "extended" if self.extended else "normal"
         with self.lock:
             self.state["extended"] = self.extended
-            todo = [
-                e["i"] for e in self.state["songs"] if e["status"] != "done"
-            ]
+            songs = self.state["songs"]
+            if upgrade:
+                todo = [
+                    e["i"] for e in songs
+                    if e["status"] == "done" and e["version"] not in (None, want)
+                    and not (self.extended and e["no_ext"])
+                ]
+            else:
+                todo = [
+                    e["i"] for e in songs if e["status"] not in ("done", "choice")
+                ]
+            self.keep = {
+                i: {k: songs[i][k] for k in ("status", "note", "file", "version")}
+                for i in todo if upgrade
+            }
             self.state["phase"] = "downloading"
             self.state["message"] = ""
             for i in todo:
-                self.state["songs"][i].update(
-                    status="queued", note="", file=None, candidates=None
-                )
+                songs[i].update(status="queued", note="", file=None, candidates=None)
+            self._recount()
 
         self._download_indices(todo, prefer_extended=self.extended)
 
         # Per i brani ancora in errore: propone i risultati della ricerca
         # su YouTube e lascia scegliere all'utente la versione giusta.
         with self.lock:
-            leftovers = [
-                e["i"] for e in self.state["songs"] if e["status"] == "error"
-            ]
+            leftovers = [i for i in todo if songs[i]["status"] == "error"]
         if leftovers and not self.stop.is_set():
-            self._set(message="Cerco alternative per i brani non trovati…")
+            self._set(message="Cerco alternative per i brani non scaricati…")
             for i in leftovers:
                 if self.stop.is_set():
                     break
                 cands = self._get_candidates(self.song_objs[i])
-                with self.lock:
-                    e = self.state["songs"][i]
-                    if cands:
-                        e.update(
-                            status="choice",
-                            note="scegli tu la versione giusta",
-                            candidates=cands,
-                        )
-                    else:
-                        e["note"] = "nessun risultato su YouTube"
-                    self.state["errors"] = sum(
-                        x["status"] == "error" for x in self.state["songs"]
-                    )
+                if cands:
+                    with self.lock:
+                        songs[i].update(status="choice", candidates=cands)
+                        self._recount()
 
         with self.lock:
             stopped = self.stop.is_set()
-            for e in self.state["songs"]:
-                if e["status"] in ("queued", "downloading"):
-                    e["status"] = "pending"
+            self._unstick(todo)
+            self.keep = {}
             self.state["phase"] = "ready" if stopped else "done"
-            choices = sum(e["status"] == "choice" for e in self.state["songs"])
-            if stopped:
-                self.state["message"] = (
-                    "Download interrotto: puoi riprenderlo quando vuoi."
-                )
-            else:
-                parts = []
-                if choices:
-                    parts.append(
-                        f"{choices} brani non trovati automaticamente: "
-                        "scegli tu la versione giusta dall'elenco qui sotto."
-                    )
-                if self.state["errors"]:
-                    parts.append(
-                        f"{self.state['errors']} brani non scaricati. "
-                        "Premi «Riprova gli errori» per un nuovo tentativo."
-                    )
-                self.state["message"] = " ".join(parts)
+            self.state["message"] = (
+                "Download interrotto: puoi riprenderlo quando vuoi."
+                if stopped else self._summary()
+            )
 
     def _get_candidates(self, song, limit=8):
         """Risultati della ricerca su YouTube fra cui far scegliere l'utente."""
@@ -970,14 +1081,18 @@ class Session:
         """Scarica il video scelto dall'utente per un brano non trovato."""
         i, url = arg
         self._get_downloader()
-        self.stop.clear()
-        song = self.song_objs[i]
-        song.download_url = url
+        self.song_objs[i].download_url = url
+        self.manual.add(i)
         self._download_indices([i], success_note="scelta manuale")
         with self.lock:
-            ok = self.state["songs"][i]["status"] == "done"
-        if not ok:
-            song.download_url = None  # i prossimi tentativi ricercano da capo
+            entry = self.state["songs"][i]
+            if entry["status"] != "done":
+                # il video scelto non si scarica: se ne può scegliere un altro
+                self.manual.discard(i)
+                entry["status"] = "choice"
+                self._recount()
+            if self.state["phase"] == "done":
+                self.state["message"] = self._summary()
 
 
 _sessions: dict = {}  # sid -> Session, in ordine di creazione
@@ -1042,7 +1157,9 @@ def api_load(sid):
                 jsonify(error="C'è già un'operazione in corso in questa scheda."),
                 409,
             )
-    s.jobs.put(("load", url))
+        # subito, non quando parte il lavoro: un doppio clic non lo accoda due volte
+        s.state.update(phase="loading", message="")
+    s.jobs.put(("load", (url, bool(data.get("extended")))))
     return jsonify(ok=True)
 
 
@@ -1051,16 +1168,24 @@ def api_download(sid):
     s = _get_session(sid)
     if s is None:
         return jsonify(error="Scheda inesistente."), 404
+    data = request.get_json(force=True, silent=True) or {}
     with s.lock:
-        if s.state["phase"] not in ("ready", "done"):
+        phase = s.state["phase"]
+        if phase == "downloading":
+            return jsonify(error="C'è già un download in corso."), 409
+        # "error" con l'elenco presente: download andato male, si può riprovare
+        if phase not in ("ready", "done", "error") or not s.state["songs"]:
             return jsonify(error="Carica prima una playlist."), 409
         if s.source == "soundcloud":
             return jsonify(
                 error="Da SoundCloud si scarica solo col free download: "
                 "apri il link del brano, completa il gate e poi importa il file."
             ), 400
-    data = request.get_json(force=True, silent=True) or {}
-    s.jobs.put(("download", bool(data.get("extended"))))
+        # subito, così un doppio clic non accoda due download e uno Stop
+        # premuto prima che il lavoro parta non va perso
+        s.stop.clear()
+        s.state.update(phase="downloading", message="")
+    s.jobs.put(("download", (bool(data.get("extended")), bool(data.get("upgrade")))))
     return jsonify(ok=True)
 
 
@@ -1099,6 +1224,8 @@ def api_choose(sid):
     data = request.get_json(force=True, silent=True) or {}
     i, url = data.get("i"), data.get("url")
     with s.lock:
+        if s.state["phase"] == "loading":
+            return jsonify(error="Sto caricando un'altra playlist."), 409
         if not isinstance(i, int) or i < 0 or i >= len(s.state["songs"]):
             return jsonify(error="Brano inesistente."), 404
         entry = s.state["songs"][i]
@@ -1106,6 +1233,8 @@ def api_choose(sid):
         if entry["status"] != "choice" or url not in urls:
             return jsonify(error="Scelta non valida."), 400
         entry.update(status="queued", note="")
+        if s.state["phase"] != "downloading":
+            s.stop.clear()
     s.jobs.put(("choose", (i, url)))
     return jsonify(ok=True)
 

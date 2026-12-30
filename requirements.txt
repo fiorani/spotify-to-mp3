@@ -1,4 +1,4 @@
 flask>=3
 spotdl>=4.5.2
-yt-dlp[default]>=2026.10.26
+yt-dlp[default]>=2026.12.06
 mutagen>=1.47

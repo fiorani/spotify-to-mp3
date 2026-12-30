@@ -29,17 +29,31 @@ _EXT_WORDS = {
     "ext", "and", "dance", "12", "inch", "feat", "ft", "featuring", "with",
     "remaster", "remastered",
 }
+# parole che nel titolo Spotify indicano una versione precisa («- Klaas Remix»,
+# «(Spanish Version)»): l'extended dev'essere di quella, non dell'originale
+_VERSION_WORDS = _OTHER_VERSION | {"edit", "mix", "version", "acoustic"}
+# …tranne quelle che non cambiano la versione («- Radio Edit», «(Original Mix)»)
+_NEUTRAL_WORDS = _EXT_WORDS | {
+    "radio", "single", "album", "main", "short", "video", "explicit", "clean",
+    "a", "of", "by",
+}
+# lettere che la scomposizione Unicode non riduce alla forma semplice
+_PLAIN = str.maketrans({"ø": "o", "ł": "l", "đ": "d", "ı": "i", "ß": "ss",
+                        "æ": "ae", "œ": "oe"})
 MIN_EXTRA = 15  # secondi in più (almeno) rispetto alla versione Spotify
 MAX_EXTRA = 360  # secondi in più (al massimo)
 MAX_LEN = 900  # un extended mix non dura più di 15 minuti
 
 
 def norm(text: str) -> str:
-    """minuscolo, senza accenti né punteggiatura, spazi singoli."""
+    """minuscolo, senza accenti né punteggiatura, spazi singoli.
+
+    Lettere e cifre di ogni alfabeto restano (cirillico, giapponese…).
+    """
     text = unicodedata.normalize("NFKD", text or "")
     text = "".join(c for c in text if not unicodedata.combining(c)).lower()
-    text = text.replace("&", " and ")
-    return " ".join(re.sub(r"[^a-z0-9]+", " ", text).split())
+    text = text.translate(_PLAIN).replace("&", " and ")
+    return " ".join(re.sub(r"[\W_]+", " ", text).split())
 
 
 def _tokens(text: str) -> set:
@@ -49,6 +63,20 @@ def _tokens(text: str) -> set:
 def main_title(name: str) -> str:
     """Titolo senza «(feat. …)», «- Radio Edit», «[…]»."""
     return re.split(r"\s[-–—]\s|[(\[]", name or "")[0].strip() or (name or "")
+
+
+def version_words(name: str) -> set:
+    """Parole che identificano la versione nel titolo Spotify.
+
+    «X - Klaas Vocal Edit» → {klaas}, «X - Remix» → {remix},
+    «X (feat. Y) - Radio Edit» → niente.
+    """
+    out = set()
+    for part in re.split(r"\s[-–—]\s|[()\[\]]", name or "")[1:]:
+        words = _tokens(part)
+        if words & _VERSION_WORDS:
+            out |= {w for w in words - _NEUTRAL_WORDS if not w.isdigit()}
+    return out
 
 
 def is_extended(name: str) -> bool:
@@ -65,8 +93,11 @@ def match_score(song_name, artists, duration, cand_name, cand_author, cand_dur):
     toks = _tokens(cand_name)
     if "extended" not in toks:
         return None
-    if not _tokens(main_title(song_name)) <= toks:
+    title = _tokens(main_title(song_name))
+    if not title or not title <= toks:
         return None  # il titolo deve esserci tutto
+    if not version_words(song_name) <= toks:
+        return None  # extended dell'originale, non di questo remix
     if not _has_artist(artists, f"{cand_name} {cand_author}"):
         return None
     if (toks & _OTHER_VERSION) - _tokens(song_name):
@@ -88,7 +119,10 @@ def match_score(song_name, artists, duration, cand_name, cand_author, cand_dur):
 
 
 def query(song) -> str:
-    return f"{song.artists[0]} - {main_title(song.name)} extended mix"
+    version = " ".join(sorted(version_words(song.name)))
+    return " ".join(
+        f"{song.artists[0]} - {main_title(song.name)} {version} extended mix".split()
+    )
 
 
 def search_youtube(providers, song):
@@ -121,7 +155,7 @@ def search_soundcloud(song):
     try:
         data = soundcloud_source._call(
             "search/tracks",
-            q=f"{song.artists[0]} {main_title(song.name)} extended",
+            q=query(song),
             limit=30,
         )
     except Exception:

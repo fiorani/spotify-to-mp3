@@ -50,7 +50,19 @@ PORT=9000 ./run.sh
 3. I file finiscono in `downloads/<nome playlist>/`.
 4. Se qualche brano non viene trovato automaticamente, la riga mostra dei
    candidati: scegli quello giusto dall'elenco.
-5. Se qualche brano fallisce, **Riprova gli errori** ritenta solo quelli.
+5. Se qualche brano fallisce, il motivo è scritto sulla riga e **Riprova gli
+   errori** ritenta solo quelli.
+
+### Versione normale o extended mix
+
+Il menu accanto al pulsante sceglie quale versione cercare. Con **Extended mix**
+il sito cerca prima la versione estesa (YouTube, o SoundCloud con download
+diretto) e, se non la trova, scarica la normale. I file extended hanno
+« (Extended Mix)» nel nome.
+
+Se hai già scaricato la playlist nell'altra versione compare un pulsante in più,
+che cerca quella scelta nel menu anche per i brani già presenti. I file che hai
+già non vengono cancellati.
 
 I tag includono: titolo, artista, album, data, genere, copertina, ISRC e
 numero di traccia (da Spotify). L'audio viene da YouTube Music o YouTube,
